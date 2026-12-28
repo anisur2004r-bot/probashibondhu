@@ -1,0 +1,155 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    "publicProfiles": {
+      ".indexOn": ["country", "countryCode", "city", "homeDistrict", "joinedAt", "verificationStatus", "accountStatus"],
+      ".read": "auth != null && (auth.token.admin === true || (auth.token.email_verified === true && root.child('publicProfiles').child(auth.uid).child('accountStatus').val() === 'active'))",
+      "$uid": {
+        ".write": false
+      }
+    },
+
+    "publicPreview": {
+      ".read": true,
+      ".write": false
+    },
+
+    "suspendedProfiles": {
+      ".read": "auth != null && auth.token.admin === true",
+      ".write": false
+    },
+
+    "avatars": {
+      "$uid": {
+        ".read": "auth != null && (auth.token.admin === true || auth.uid === $uid || (auth.token.email_verified === true && root.child('publicProfiles').child(auth.uid).child('accountStatus').val() === 'active'))",
+        ".write": false
+      }
+    },
+
+    "privateProfiles": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true)",
+        ".write": false,
+        "settings": {
+          ".write": false
+        }
+      }
+    },
+
+    "indexes": {
+      ".read": "auth != null && (auth.token.admin === true || (auth.token.email_verified === true && root.child('publicProfiles').child(auth.uid).child('accountStatus').val() === 'active'))",
+      ".write": false,
+      "byCountry": {
+        "$code": { ".indexOn": ".value" }
+      },
+      "byDistrict": {
+        "$district": { ".indexOn": ".value" }
+      }
+    },
+
+    "presence": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || (root.child('userActiveRoom').child(auth.uid).child('partnerId').val() === $uid && root.child('privateProfiles').child($uid).child('settings').child('showOnlineStatus').val() === true))",
+        ".write": "auth != null && auth.uid === $uid && root.child('publicProfiles').child(auth.uid).child('accountStatus').val() === 'active'",
+        ".validate": "newData.hasChildren(['online', 'availableForChat', 'lastSeen'])",
+        "online": { ".validate": "newData.isBoolean()" },
+        "availableForChat": {
+          ".validate": "newData.isBoolean() && (newData.val() === false || root.child('publicProfiles').child(auth.uid).child('verificationStatus').val() === 'verified')"
+        },
+        "lastSeen": { ".validate": "newData.isNumber() && newData.val() === now" },
+        "$other": { ".validate": false }
+      }
+    },
+
+    "matchState": {
+      ".read": false,
+      ".write": false
+    },
+
+    "userActiveRoom": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": false
+      }
+    },
+
+    "recentPartners": {
+      ".read": false,
+      ".write": false
+    },
+
+    "chatRooms": {
+      "$roomId": {
+        ".read": "auth != null && data.child('participants').child(auth.uid).val() === true",
+        ".write": false,
+        "messages": {
+          "$msgId": {
+            ".write": "auth != null && !data.exists() && root.child('chatRooms').child($roomId).child('participants').child(auth.uid).val() === true && root.child('chatRooms').child($roomId).child('status').val() === 'active' && root.child('publicProfiles').child(auth.uid).child('accountStatus').val() === 'active'",
+            ".validate": "newData.hasChildren(['senderId', 'text', 'createdAt'])",
+            "senderId": { ".validate": "newData.val() === auth.uid" },
+            "text": { ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 1000" },
+            "createdAt": { ".validate": "newData.isNumber() && newData.val() === now" },
+            "$other": { ".validate": false }
+          }
+        },
+        "typing": {
+          "$uid": {
+            ".write": "auth != null && auth.uid === $uid && root.child('chatRooms').child($roomId).child('participants').child(auth.uid).val() === true && root.child('chatRooms').child($roomId).child('status').val() === 'active' && root.child('publicProfiles').child(auth.uid).child('accountStatus').val() === 'active'",
+            ".validate": "newData.isBoolean()"
+          }
+        }
+      }
+    },
+
+    "blocks": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        "$blockedUid": {
+          ".write": "auth != null && auth.uid === $uid && $blockedUid !== auth.uid && root.child('publicProfiles').child(auth.uid).child('accountStatus').val() === 'active'",
+          ".validate": "!newData.exists() || (newData.hasChildren(['createdAt']) && newData.child('createdAt').isNumber() && newData.child('createdAt').val() === now)",
+          "createdAt": { ".validate": "newData.isNumber() && newData.val() === now" },
+          "$other": { ".validate": false }
+        }
+      }
+    },
+
+    "notifications": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        "$notifId": {
+          "read": {
+            ".write": "auth != null && auth.uid === $uid && data.exists() && newData.val() === true",
+            ".validate": "newData.isBoolean()"
+          }
+        }
+      }
+    },
+
+    "stats": {
+      ".read": true,
+      ".write": false
+    },
+
+    "reports": {
+      ".read": "auth != null && auth.token.admin === true",
+      ".write": false
+    },
+
+    "verificationRequests": {
+      ".read": "auth != null && auth.token.admin === true",
+      ".write": false
+    },
+
+    "adminAuditLogs": {
+      ".read": "auth != null && auth.token.admin === true",
+      ".write": false
+    },
+
+    "contactMessages": {
+      ".read": "auth != null && auth.token.admin === true",
+      ".write": false
+    }
+  }
+}

@@ -1,0 +1,163 @@
+@import "tailwindcss";
+
+@theme {
+  --color-sand: #e8e5d9;
+  --color-sand-soft: #f2efe5;
+  --color-sand-deep: #dcd7c6;
+  --color-ink: #0b2238;
+  --color-ink-soft: #1d3954;
+  --color-ink-muted: #4a5d6e;
+  --color-aqua: #b8e0ec;
+  --color-aqua-deep: #2f7d95;
+
+  /* Compatibility aliases mapped to the new palette */
+  --color-navy: #0b2238;
+  --color-navy-light: #1d3954;
+  --color-brand: #0b2238;
+  --color-brand-hover: #1d3954;
+  --color-cyan-accent: #b8e0ec;
+  --color-canvas: #e8e5d9;
+  --color-surface: #f2efe5;
+  --color-muted: #4a5d6e;
+
+  --font-display: "Rubik", system-ui, -apple-system, sans-serif;
+  --font-nav: "Bebas Neue", "Rubik", sans-serif;
+  --font-sans: "Rubik", system-ui, -apple-system, sans-serif;
+  --font-mono: "Fira Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --sand: #e8e5d9;
+  --sand-soft: #f2efe5;
+  --ink: #0b2238;
+  --aqua: #b8e0ec;
+  --paper-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 .2 0 0 0 0 .2 0 0 0 0 .25 0 0 0 .07 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    color: var(--ink);
+    background-color: var(--sand);
+  }
+
+  body {
+    background-color: var(--sand);
+    background-image: var(--paper-grain);
+    background-repeat: repeat;
+    background-size: 220px 220px;
+    color: var(--ink);
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  button, a, select, input, textarea {
+    outline-color: var(--ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+  }
+}
+
+.paper-surface {
+  background-color: var(--sand);
+  background-image: var(--paper-grain);
+  background-repeat: repeat;
+  background-size: 220px 220px;
+}
+
+.font-nav {
+  font-family: var(--font-nav);
+  letter-spacing: 0.06em;
+}
+
+/* Landing Hero scoped viewport lock (never applied globally!) */
+.hero-lock {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  touch-action: none;
+  background-color: var(--sand);
+  background-image: var(--paper-grain);
+  background-repeat: repeat;
+  background-size: 220px 220px;
+}
+
+.hero-nav-diff {
+  color: #f3ffff;
+  mix-blend-mode: difference;
+}
+
+.hero-cursor-ring {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: var(--ring, 64px);
+  height: var(--ring, 64px);
+  margin-left: calc(var(--ring, 64px) / -2);
+  margin-top: calc(var(--ring, 64px) / -2);
+  border-radius: 9999px;
+  border: 1.5px solid #ffffff;
+  mix-blend-mode: difference;
+  pointer-events: none;
+  z-index: 60;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .hero-cursor-ring {
+    display: none;
+  }
+}
+
+@keyframes pulse-ring {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.7;
+  }
+  70% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-pulse-ring {
+  animation: pulse-ring 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-fade-up {
+  animation: fade-up 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-ring,
+  .animate-fade-up,
+  .animate-bounce,
+  .animate-spin {
+    animation: none !important;
+  }
+  .hero-cursor-ring {
+    display: none !important;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ProbashiBondhu",
+  "description": "Connecting Bangladeshis Around the World. An international community platform for Bangladeshi expatriates to discover members by country and city and connect through one-to-one random chat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
