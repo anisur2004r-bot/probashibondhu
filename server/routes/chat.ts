@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import express, { type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { adminDb, isAdminConfigured } from '../firebaseAdmin.ts';
@@ -12,14 +13,55 @@ const QUEUE_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes max queue wait
 const QUEUE_STALE_MS = 45 * 1000; // Remove searching user if no heartbeat for 45s
 const ACTIVE_STALE_MS = 55 * 1000; // End room if partner has no heartbeat for 55s
 const LOCK_STALE_MS = 5 * 1000; // Recover lock automatically if a worker crashes
+const LOCK_MAX_ATTEMPTS = 8;
 
 const chatLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 90,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many chat requests. Please wait a moment.' },
+  message: { error: 'Too many chat requests. Please wait a moment.', code: 'RATE_LIMIT' },
 });
+
+class ChatQueueBusyError extends Error {
+  readonly code = 'QUEUE_BUSY';
+  constructor(message = 'Matching queue is briefly busy. Please try again in a moment.') {
+    super(message);
+    this.name = 'ChatQueueBusyError';
+  }
+}
+
+function respondChatError(res: Response, routeLabel: string, err: unknown, fallback: string): void {
+  if (err instanceof ChatQueueBusyError) {
+    console.warn(`[chat ${routeLabel}] QUEUE_BUSY`);
+    res.status(503).json({ error: err.message, code: 'QUEUE_BUSY', retryable: true });
+    return;
+  }
+  const msg = err instanceof Error ? err.message : 'unknown';
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes('maxretry') ||
+    lower.includes('timeout') ||
+    lower.includes('unavailable') ||
+    lower.includes('disconnected') ||
+    lower.includes('econnreset')
+  ) {
+    console.warn(`[chat ${routeLabel}] DB_BUSY: ${msg}`);
+    res.status(503).json({
+      error: 'Random Chat is temporarily busy. Please try again in a moment.',
+      code: 'DB_BUSY',
+      retryable: true,
+    });
+    return;
+  }
+  console.error(`[chat ${routeLabel}] CHAT_ERROR: ${msg}`);
+  res.status(500).json({ error: fallback, code: 'CHAT_ERROR', retryable: true });
+}
+
+interface LockRecord {
+  token: string;
+  acquiredAt: number;
+}
 
 interface StoredPublicProfile {
   fullName?: string;
@@ -65,6 +107,7 @@ function ensureAdminDb(res: Response): boolean {
   if (!isAdminConfigured || !adminDb) {
     res.status(503).json({
       error: 'Firebase Admin SDK is not configured on this server yet.',
+      code: 'ADMIN_NOT_CONFIGURED',
     });
     return false;
   }
@@ -93,31 +136,39 @@ function isEligibleProfile(profile: StoredPublicProfile | null | undefined): boo
   return Boolean(profile && profile.accountStatus === 'active' && profile.emailVerified === true);
 }
 
-async function acquireMatchLock(): Promise<number | null> {
+async function acquireMatchLock(): Promise<string | null> {
   if (!adminDb) return null;
   const lockRef = adminDb.ref('matchState/lock');
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const token = Date.now() + Math.floor(Math.random() * 997);
-    const now = Date.now();
-    const res = await lockRef.transaction((current: number | null) => {
-      if (current && now - current < LOCK_STALE_MS) {
+  for (let attempt = 0; attempt < LOCK_MAX_ATTEMPTS; attempt += 1) {
+    const token = randomUUID();
+    const res = await lockRef.transaction((current: LockRecord | number | null) => {
+      const attemptNow = Date.now();
+      const lockedAt =
+        typeof current === 'number'
+          ? current
+          : current && typeof current.acquiredAt === 'number'
+            ? current.acquiredAt
+            : 0;
+      if (lockedAt > 0 && attemptNow - lockedAt < LOCK_STALE_MS) {
         return; // abort
       }
-      return token;
+      return { token, acquiredAt: attemptNow };
     });
-    if (res.committed && res.snapshot.val() === token) {
+    const val = res.snapshot.val() as LockRecord | null;
+    if (res.committed && val && val.token === token) {
       return token;
     }
-    await new Promise((r) => setTimeout(r, 120 + attempt * 60));
+    const jitter = Math.floor(Math.random() * 40);
+    await new Promise((r) => setTimeout(r, 60 + attempt * 45 + jitter));
   }
   return null;
 }
 
-async function releaseMatchLock(token: number | null): Promise<void> {
-  if (!adminDb || token === null) return;
+async function releaseMatchLock(token: string | null): Promise<void> {
+  if (!adminDb || !token) return;
   try {
-    await adminDb.ref('matchState/lock').transaction((current: number | null) => {
-      if (current === token) return null;
+    await adminDb.ref('matchState/lock').transaction((current: LockRecord | number | null) => {
+      if (current && typeof current === 'object' && current.token === token) return null;
       return;
     });
   } catch {
@@ -127,13 +178,15 @@ async function releaseMatchLock(token: number | null): Promise<void> {
 
 async function closeActiveRoomForUser(
   uid: string,
-  endReason: 'partner_left' | 'partner_disconnected' | 'skipped'
+  endReason: 'partner_left' | 'partner_disconnected' | 'skipped',
+  knownActive?: ActiveEntry | null
 ): Promise<string | null> {
   if (!adminDb) return null;
-  const activeSnap = await adminDb.ref(`matchState/active/${uid}`).once('value');
-  const active = activeSnap.val() as ActiveEntry | null;
+  const active =
+    knownActive !== undefined
+      ? knownActive
+      : ((await adminDb.ref(`matchState/active/${uid}`).once('value')).val() as ActiveEntry | null);
   if (!active?.roomId) {
-    await adminDb.ref(`userActiveRoom/${uid}`).set(null);
     return null;
   }
 
@@ -160,8 +213,10 @@ async function closeActiveRoomForUser(
   return partnerId || null;
 }
 
-async function pruneStaleQueueAndActive(now: number): Promise<Record<string, QueueEntry>> {
-  if (!adminDb) return {};
+async function pruneStaleQueueAndActive(
+  now: number
+): Promise<{ liveQueue: Record<string, QueueEntry>; liveActive: Record<string, ActiveEntry> }> {
+  if (!adminDb) return { liveQueue: {}, liveActive: {} };
   const [queueSnap, activeSnap] = await Promise.all([
     adminDb.ref('matchState/queue').once('value'),
     adminDb.ref('matchState/active').once('value'),
@@ -171,6 +226,7 @@ async function pruneStaleQueueAndActive(now: number): Promise<Record<string, Que
   const active = (activeSnap.val() as Record<string, ActiveEntry> | null) ?? {};
   const updates: Record<string, unknown> = {};
   const liveQueue: Record<string, QueueEntry> = {};
+  const liveActive: Record<string, ActiveEntry> = {};
 
   for (const [entryUid, entry] of Object.entries(queue)) {
     if (
@@ -205,6 +261,8 @@ async function pruneStaleQueueAndActive(now: number): Promise<Record<string, Que
         updates[`userActiveRoom/${entry.partnerId}/endReason`] = 'partner_disconnected';
         updates[`userActiveRoom/${entry.partnerId}/updatedAt`] = now;
       }
+    } else {
+      liveActive[activeUid] = entry;
     }
   }
 
@@ -212,42 +270,68 @@ async function pruneStaleQueueAndActive(now: number): Promise<Record<string, Que
     await adminDb.ref().update(updates);
   }
 
-  return liveQueue;
+  return { liveQueue, liveActive };
 }
 
 async function tryMatchUserWithQueue(
   uid: string,
   myProfile: StoredPublicProfile,
   excludeId?: string,
-  forceJoinQueue = true
+  forceJoinQueue = true,
+  closeExistingReason?: 'partner_left' | 'skipped'
 ): Promise<
   | { status: 'connected'; roomId: string; partner: SanitizedPartner; startedAt: number }
   | { status: 'searching'; joinedAt: number; expiresAt: number }
   | { status: 'timeout'; message: string }
 > {
   if (!adminDb) throw new Error('Admin DB unavailable');
-  const now = Date.now();
   const lockToken = await acquireMatchLock();
+  if (!lockToken) {
+    throw new ChatQueueBusyError();
+  }
   try {
-    // Re-check if another concurrent request already matched us!
-    const myActiveSnap = await adminDb.ref(`userActiveRoom/${uid}`).once('value');
-    const myActive = myActiveSnap.val() as {
+    const now = Date.now();
+    let effectiveExcludeId = excludeId;
+
+    const [myActiveEntrySnap, myPointerSnap] = await Promise.all([
+      adminDb.ref(`matchState/active/${uid}`).once('value'),
+      adminDb.ref(`userActiveRoom/${uid}`).once('value'),
+    ]);
+    const myActiveEntry = myActiveEntrySnap.val() as ActiveEntry | null;
+    const myPointer = myPointerSnap.val() as {
       roomId?: string;
       status?: string;
       partner?: SanitizedPartner;
       startedAt?: number;
     } | null;
-    if (myActive?.status === 'active' && myActive.roomId && myActive.partner) {
-      await adminDb.ref(`matchState/active/${uid}/lastHeartbeatAt`).set(now);
-      return {
-        status: 'connected',
-        roomId: myActive.roomId,
-        partner: myActive.partner,
-        startedAt: myActive.startedAt ?? now,
-      };
+
+    if (closeExistingReason) {
+      if (myActiveEntry?.roomId) {
+        const prevPartnerId = await closeActiveRoomForUser(uid, closeExistingReason, myActiveEntry);
+        if (closeExistingReason === 'skipped' && prevPartnerId && !effectiveExcludeId) {
+          effectiveExcludeId = prevPartnerId;
+        }
+      }
+    } else if (myActiveEntry?.roomId && myPointer?.status === 'active' && myPointer.partner) {
+      const roomStatusSnap = await adminDb
+        .ref(`chatRooms/${myActiveEntry.roomId}/status`)
+        .once('value');
+      if (roomStatusSnap.val() === 'active') {
+        await adminDb.ref(`matchState/active/${uid}/lastHeartbeatAt`).set(now);
+        return {
+          status: 'connected',
+          roomId: myActiveEntry.roomId,
+          partner: myPointer.partner,
+          startedAt: myPointer.startedAt ?? myActiveEntry.joinedAt ?? now,
+        };
+      }
+      await adminDb.ref().update({
+        [`matchState/active/${uid}`]: null,
+        [`userActiveRoom/${uid}`]: null,
+      });
     }
 
-    const liveQueue = await pruneStaleQueueAndActive(now);
+    const { liveQueue, liveActive } = await pruneStaleQueueAndActive(now);
     const existingMyEntry = liveQueue[uid];
 
     // Gather eligible candidates excluding self
@@ -256,39 +340,50 @@ async function tryMatchUserWithQueue(
       .sort((a, b) => (liveQueue[a]?.joinedAt ?? 0) - (liveQueue[b]?.joinedAt ?? 0));
 
     // Prefer someone other than excludeId if more than one person is waiting
-    const orderedCandidates = excludeId
+    const orderedCandidates = effectiveExcludeId
       ? [
-          ...candidateIds.filter((cid) => cid !== excludeId),
-          ...candidateIds.filter((cid) => cid === excludeId),
+          ...candidateIds.filter((cid) => cid !== effectiveExcludeId),
+          ...candidateIds.filter((cid) => cid === effectiveExcludeId),
         ]
       : candidateIds;
+
+    const staleQueuedIds: Record<string, null> = {};
+    const eligibleToFetch: string[] = [];
+
+    for (const candidateUid of orderedCandidates) {
+      const candEntry = liveQueue[candidateUid];
+      if (!candEntry) continue;
+      if (effectiveExcludeId && candidateUid === effectiveExcludeId && orderedCandidates.length === 1) {
+        if (now - candEntry.joinedAt < 6000) continue;
+      }
+      // Reuse the liveActive snapshot already read inside the lock
+      if (liveActive[candidateUid]) {
+        staleQueuedIds[`matchState/queue/${candidateUid}`] = null;
+        continue;
+      }
+      eligibleToFetch.push(candidateUid);
+    }
 
     let matchedUid: string | null = null;
     let matchedProfile: StoredPublicProfile | null = null;
 
-    for (const candidateUid of orderedCandidates) {
-      // Avoid instantly rematching someone who explicitly excluded us when they are the only pair
-      const candEntry = liveQueue[candidateUid];
-      if (!candEntry) continue;
-      if (excludeId && candidateUid === excludeId && orderedCandidates.length === 1) {
-        // Still allow rematch ONLY after 8s so two testing users aren't permanently stuck alone,
-        // while instant Next avoids looping within the first few seconds if desired
-        if (now - candEntry.joinedAt < 6000) continue;
+    // Batch-fetch candidate publicProfiles in small parallel waves (up to 5 at a time)
+    for (let i = 0; i < eligibleToFetch.length && !matchedUid; i += 5) {
+      const batch = eligibleToFetch.slice(i, i + 5);
+      const snaps = await Promise.all(
+        batch.map((cid) => adminDb!.ref(`publicProfiles/${cid}`).once('value'))
+      );
+      for (let j = 0; j < batch.length; j += 1) {
+        const candidateUid = batch[j];
+        const candProfile = snaps[j].val() as StoredPublicProfile | null;
+        if (!isEligibleProfile(candProfile)) {
+          staleQueuedIds[`matchState/queue/${candidateUid}`] = null;
+          continue;
+        }
+        matchedUid = candidateUid;
+        matchedProfile = candProfile;
+        break;
       }
-
-      const [candPubSnap, candActiveSnap] = await Promise.all([
-        adminDb.ref(`publicProfiles/${candidateUid}`).once('value'),
-        adminDb.ref(`matchState/active/${candidateUid}`).once('value'),
-      ]);
-      const candProfile = candPubSnap.val() as StoredPublicProfile | null;
-      if (!isEligibleProfile(candProfile) || candActiveSnap.exists()) {
-        await adminDb.ref(`matchState/queue/${candidateUid}`).set(null);
-        continue;
-      }
-
-      matchedUid = candidateUid;
-      matchedProfile = candProfile;
-      break;
     }
 
     if (matchedUid && matchedProfile) {
@@ -298,6 +393,7 @@ async function tryMatchUserWithQueue(
       const partnerForThem = sanitizePartner(uid, myProfile);
 
       const updates: Record<string, unknown> = {
+        ...staleQueuedIds,
         [`matchState/queue/${uid}`]: null,
         [`matchState/queue/${matchedUid}`]: null,
         [`matchState/active/${uid}`]: {
@@ -351,12 +447,18 @@ async function tryMatchUserWithQueue(
     // Nobody available right now
     if (!forceJoinQueue) {
       if (!existingMyEntry) {
+        if (Object.keys(staleQueuedIds).length > 0) {
+          await adminDb.ref().update(staleQueuedIds);
+        }
         return {
           status: 'timeout',
           message: 'No members are available right now. Please try again later.',
         };
       }
-      await adminDb.ref(`matchState/queue/${uid}/lastHeartbeatAt`).set(now);
+      await adminDb.ref().update({
+        ...staleQueuedIds,
+        [`matchState/queue/${uid}/lastHeartbeatAt`]: now,
+      });
       return {
         status: 'searching',
         joinedAt: existingMyEntry.joinedAt,
@@ -371,13 +473,17 @@ async function tryMatchUserWithQueue(
       joinedAt,
       lastHeartbeatAt: now,
       expiresAt,
-      ...(excludeId ? { excludeId } : {}),
+      ...(effectiveExcludeId ? { excludeId: effectiveExcludeId } : {}),
     };
 
-    await adminDb.ref().update({
+    const updates: Record<string, unknown> = {
+      ...staleQueuedIds,
       [`matchState/queue/${uid}`]: nextEntry,
-      [`userActiveRoom/${uid}`]: null,
-    });
+    };
+    if (myPointer) {
+      updates[`userActiveRoom/${uid}`] = null;
+    }
+    await adminDb.ref().update(updates);
 
     return { status: 'searching', joinedAt, expiresAt };
   } finally {
@@ -424,8 +530,7 @@ router.get('/status', async (_req, res: Response) => {
       searchingCount,
     });
   } catch (err) {
-    console.error('Error reading chat status:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({ error: 'Unable to read chat status.' });
+    respondChatError(res, 'status', err, 'Unable to read chat status.');
   }
 });
 
@@ -435,7 +540,7 @@ router.post('/start', chatLimiter, requireAuth, async (req: AuthenticatedRequest
   const uid = req.user!.uid;
 
   if (!req.user!.email_verified) {
-    res.status(403).json({ error: 'Please verify your email address to use Random Chat.' });
+    res.status(403).json({ error: 'Please verify your email address to use Random Chat.', code: 'EMAIL_UNVERIFIED' });
     return;
   }
 
@@ -443,11 +548,11 @@ router.post('/start', chatLimiter, requireAuth, async (req: AuthenticatedRequest
     const pubSnap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
     const profile = pubSnap.val() as StoredPublicProfile | null;
     if (!profile) {
-      res.status(403).json({ error: 'Please complete your profile before starting Random Chat.' });
+      res.status(403).json({ error: 'Please complete your profile before starting Random Chat.', code: 'PROFILE_INCOMPLETE' });
       return;
     }
     if (profile.accountStatus !== 'active') {
-      res.status(403).json({ error: 'Suspended accounts cannot use Random Chat.' });
+      res.status(403).json({ error: 'Suspended accounts cannot use Random Chat.', code: 'ACCOUNT_SUSPENDED' });
       return;
     }
     if (profile.emailVerified !== true) {
@@ -460,14 +565,16 @@ router.post('/start', chatLimiter, requireAuth, async (req: AuthenticatedRequest
       typeof body.excludeId === 'string' && body.excludeId.trim() ? body.excludeId.trim() : undefined;
     const isNext = body.reason === 'next';
 
-    // Always cleanly close any prior active room when starting fresh or clicking Next
-    await closeActiveRoomForUser(uid, isNext ? 'skipped' : 'partner_left');
-
-    const result = await tryMatchUserWithQueue(uid, profile, excludeId, true);
+    const result = await tryMatchUserWithQueue(
+      uid,
+      profile,
+      excludeId,
+      true,
+      isNext ? 'skipped' : 'partner_left'
+    );
     res.json(result);
   } catch (err) {
-    console.error('Error starting random chat:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({ error: 'Unable to start Random Chat right now.' });
+    respondChatError(res, 'start', err, 'Unable to start Random Chat right now.');
   }
 });
 
@@ -494,22 +601,32 @@ router.post('/heartbeat', chatLimiter, requireAuth, async (req: AuthenticatedReq
     } | null;
 
     if (pointer?.status === 'ended') {
-      await adminDb.ref(`matchState/active/${uid}`).set(null);
+      await adminDb.ref().update({
+        [`matchState/active/${uid}`]: null,
+        [`userActiveRoom/${uid}`]: null,
+      });
       res.json({ status: 'ended', endReason: pointer.endReason ?? 'partner_left' });
       return;
     }
 
     if (active?.roomId) {
-      const [roomSnap, partnerActiveSnap] = await Promise.all([
-        adminDb.ref(`chatRooms/${active.roomId}`).once('value'),
+      const [roomStatusSnap, partnerActiveSnap] = await Promise.all([
+        adminDb.ref(`chatRooms/${active.roomId}/status`).once('value'),
         adminDb.ref(`matchState/active/${active.partnerId}`).once('value'),
       ]);
-      const room = roomSnap.val() as { status?: string; endReason?: string } | null;
+      const roomStatus = roomStatusSnap.val() as string | null;
       const partnerActive = partnerActiveSnap.val() as ActiveEntry | null;
 
-      if (!room || room.status !== 'active') {
-        await adminDb.ref(`matchState/active/${uid}`).set(null);
-        res.json({ status: 'ended', endReason: room?.endReason ?? 'partner_left' });
+      if (roomStatus !== 'active') {
+        const endReasonSnap = await adminDb.ref(`chatRooms/${active.roomId}/endReason`).once('value');
+        await adminDb.ref().update({
+          [`matchState/active/${uid}`]: null,
+          [`userActiveRoom/${uid}`]: null,
+        });
+        res.json({
+          status: 'ended',
+          endReason: typeof endReasonSnap.val() === 'string' ? (endReasonSnap.val() as string) : 'partner_left',
+        });
         return;
       }
 
@@ -518,7 +635,15 @@ router.post('/heartbeat', chatLimiter, requireAuth, async (req: AuthenticatedReq
         typeof partnerActive.lastHeartbeatAt !== 'number' ||
         now - partnerActive.lastHeartbeatAt > ACTIVE_STALE_MS
       ) {
-        await closeActiveRoomForUser(uid, 'partner_disconnected');
+        const lockToken = await acquireMatchLock();
+        if (!lockToken) {
+          throw new ChatQueueBusyError();
+        }
+        try {
+          await closeActiveRoomForUser(uid, 'partner_disconnected');
+        } finally {
+          await releaseMatchLock(lockToken);
+        }
         res.json({ status: 'ended', endReason: 'partner_disconnected' });
         return;
       }
@@ -534,8 +659,9 @@ router.post('/heartbeat', chatLimiter, requireAuth, async (req: AuthenticatedReq
     }
 
     // 2. Otherwise check searching queue
-    const queueSnap = await adminDb.ref(`matchState/queue/${uid}`).once('value');
-    const queueEntry = queueSnap.val() as QueueEntry | null;
+    const queueSnap = await adminDb.ref('matchState/queue').once('value');
+    const allQueue = (queueSnap.val() as Record<string, QueueEntry> | null) ?? {};
+    const queueEntry = allQueue[uid];
 
     if (!queueEntry) {
       if (pointer?.status === 'active' && pointer.roomId && pointer.partner) {
@@ -560,19 +686,66 @@ router.post('/heartbeat', chatLimiter, requireAuth, async (req: AuthenticatedReq
       return;
     }
 
+    // Lock-free fast-path when no other live member is waiting in the queue
+    const hasOtherLiveCandidate = Object.entries(allQueue).some(
+      ([cid, entry]) =>
+        cid !== uid &&
+        entry &&
+        typeof entry.lastHeartbeatAt === 'number' &&
+        typeof entry.expiresAt === 'number' &&
+        now - entry.lastHeartbeatAt <= QUEUE_STALE_MS &&
+        now < entry.expiresAt
+    );
+
+    if (!hasOtherLiveCandidate) {
+      const tx = await adminDb
+        .ref(`matchState/queue/${uid}`)
+        .transaction((current: QueueEntry | null) => {
+          if (!current || typeof current.joinedAt !== 'number') return;
+          return { ...current, lastHeartbeatAt: now };
+        });
+
+      if (tx.committed) {
+        res.json({
+          status: 'searching',
+          joinedAt: queueEntry.joinedAt,
+          expiresAt: queueEntry.expiresAt,
+        });
+        return;
+      }
+
+      const recheckPointerSnap = await adminDb.ref(`userActiveRoom/${uid}`).once('value');
+      const recheckPointer = recheckPointerSnap.val() as {
+        roomId?: string;
+        status?: string;
+        partner?: SanitizedPartner;
+        startedAt?: number;
+      } | null;
+      if (recheckPointer?.status === 'active' && recheckPointer.roomId && recheckPointer.partner) {
+        res.json({
+          status: 'connected',
+          roomId: recheckPointer.roomId,
+          partner: recheckPointer.partner,
+          startedAt: recheckPointer.startedAt ?? now,
+        });
+        return;
+      }
+      res.json({ status: 'idle' });
+      return;
+    }
+
     const pubSnap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
     const profile = pubSnap.val() as StoredPublicProfile | null;
     if (!isEligibleProfile(profile)) {
       await adminDb.ref(`matchState/queue/${uid}`).set(null);
-      res.status(403).json({ error: 'Account is not eligible for Random Chat.' });
+      res.status(403).json({ error: 'Account is not eligible for Random Chat.', code: 'NOT_ELIGIBLE' });
       return;
     }
 
     const result = await tryMatchUserWithQueue(uid, profile!, queueEntry.excludeId, false);
     res.json(result);
   } catch (err) {
-    console.error('Error handling chat heartbeat:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({ error: 'Unable to sync chat session.' });
+    respondChatError(res, 'heartbeat', err, 'Unable to sync chat session.');
   }
 });
 
@@ -589,12 +762,19 @@ router.post('/leave', chatLimiter, requireAuth, async (req: AuthenticatedRequest
         : 'partner_left';
 
   try {
-    await adminDb.ref(`matchState/queue/${uid}`).set(null);
-    await closeActiveRoomForUser(uid, endReason);
+    const lockToken = await acquireMatchLock();
+    if (!lockToken) {
+      throw new ChatQueueBusyError('Unable to leave chat right now. Please try again.');
+    }
+    try {
+      await adminDb.ref(`matchState/queue/${uid}`).set(null);
+      await closeActiveRoomForUser(uid, endReason);
+    } finally {
+      await releaseMatchLock(lockToken);
+    }
     res.json({ ok: true, status: 'idle' });
   } catch (err) {
-    console.error('Error leaving chat:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({ error: 'Unable to leave chat session cleanly.' });
+    respondChatError(res, 'leave', err, 'Unable to leave chat session cleanly.');
   }
 });
 

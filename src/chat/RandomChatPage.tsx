@@ -14,7 +14,12 @@ import {
 import { Avatar } from '../components/Avatar';
 import { VerificationBadge } from '../components/VerificationBadge';
 import { useApp } from '../context/AppContext';
-import { chatService, type ChatPartner, type LiveChatMessage } from '../services/chatService';
+import {
+  ChatApiError,
+  chatService,
+  type ChatPartner,
+  type LiveChatMessage,
+} from '../services/chatService';
 import { guestChatService } from '../services/guestChatService';
 import { memberService } from '../services/memberService';
 import { getCountryFlag } from '../utils/formatters';
@@ -23,7 +28,9 @@ import { GuestChatPanel } from './GuestChatPanel';
 type ChatPhase = 'idle' | 'searching' | 'timeout' | 'connected';
 
 const QUEUE_DURATION_MS = 3 * 60 * 1000;
-const HEARTBEAT_INTERVAL_MS = 10 * 1000;
+const SEARCH_HEARTBEAT_MS = 5 * 1000;
+const CONNECTED_HEARTBEAT_MS = 10 * 1000;
+const MAX_HEARTBEAT_BACKOFF_MS = 20 * 1000;
 
 function formatClock(secondsLeft: number): string {
   const s = Math.max(0, Math.floor(secondsLeft));
@@ -60,9 +67,18 @@ export const RandomChatPage: React.FC = () => {
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(QUEUE_DURATION_MS / 1000);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
 
   const phaseRef = useRef<ChatPhase>(phase);
   const roomIdRef = useRef<string | null>(roomId);
+  const sessionGenRef = useRef<number>(0);
+  const heartbeatInFlightRef = useRef<boolean>(false);
+  const heartbeatFailuresRef = useRef<number>(0);
+  const startInFlightRef = useRef<boolean>(false);
+  const timeoutHandledRef = useRef<boolean>(false);
+  const lastTypingSentRef = useRef<boolean>(false);
+  const prevMsgCountRef = useRef<number>(0);
+  const prevTypingRef = useRef<boolean>(false);
   const typingTimeoutRef = useRef<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -103,8 +119,14 @@ export const RandomChatPage: React.FC = () => {
 
   // Helper to transition into a matched live room
   const enterConnectedRoom = useCallback((nextRoomId: string, nextPartner: ChatPartner) => {
+    timeoutHandledRef.current = false;
+    heartbeatFailuresRef.current = 0;
+    lastTypingSentRef.current = false;
+    prevMsgCountRef.current = 0;
+    prevTypingRef.current = false;
     setError('');
     setSessionNotice(null);
+    setConnectionWarning(null);
     setStatusMessage('');
     setExpiresAt(null);
     setRoomId(nextRoomId);
@@ -116,6 +138,12 @@ export const RandomChatPage: React.FC = () => {
   }, []);
 
   const resetToIdle = useCallback((notice?: string) => {
+    sessionGenRef.current += 1;
+    heartbeatFailuresRef.current = 0;
+    timeoutHandledRef.current = false;
+    lastTypingSentRef.current = false;
+    prevMsgCountRef.current = 0;
+    prevTypingRef.current = false;
     setRoomId(null);
     setPartner(null);
     setPartnerAvatar(undefined);
@@ -124,12 +152,15 @@ export const RandomChatPage: React.FC = () => {
     setExpiresAt(null);
     setStatusMessage('');
     setInputText('');
+    setConnectionWarning(null);
     setSessionNotice(notice ?? null);
     setPhase('idle');
   }, []);
 
   const applyServerResult = useCallback(
     (result: Awaited<ReturnType<typeof chatService.heartbeat>>) => {
+      heartbeatFailuresRef.current = 0;
+      setConnectionWarning(null);
       if (result.status === 'connected' && result.roomId && result.partner) {
         if (roomIdRef.current !== result.roomId || phaseRef.current !== 'connected') {
           enterConnectedRoom(result.roomId, result.partner);
@@ -137,12 +168,15 @@ export const RandomChatPage: React.FC = () => {
         return;
       }
       if (result.status === 'searching') {
+        timeoutHandledRef.current = false;
         setExpiresAt(result.expiresAt);
         setStatusMessage('Nobody is online right now. Please wait while we search for someone.');
         setPhase('searching');
         return;
       }
       if (result.status === 'timeout') {
+        timeoutHandledRef.current = true;
+        sessionGenRef.current += 1;
         setExpiresAt(null);
         setRoomId(null);
         setPartner(null);
@@ -236,20 +270,60 @@ export const RandomChatPage: React.FC = () => {
     };
   }, [phase, roomId, partner, user, resetToIdle]);
 
-  // Heartbeat loop while searching or connected (prevents stale online status & triggers matching)
+  // Non-overlapping chained setTimeout heartbeat loop with exponential backoff on transient errors
   useEffect(() => {
     if (!isEligible || (phase !== 'searching' && phase !== 'connected')) return;
-    const id = window.setInterval(async () => {
+    let cancelled = false;
+    let timerId: number | null = null;
+    const baseInterval = phase === 'connected' ? CONNECTED_HEARTBEAT_MS : SEARCH_HEARTBEAT_MS;
+    const myGen = sessionGenRef.current;
+
+    const schedule = (delayMs: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(runPoll, delayMs);
+    };
+
+    const runPoll = async () => {
+      if (cancelled || myGen !== sessionGenRef.current) return;
+      if (heartbeatInFlightRef.current || startInFlightRef.current) {
+        schedule(800);
+        return;
+      }
+      heartbeatInFlightRef.current = true;
+      let nextDelay = baseInterval;
       try {
         const result = await chatService.heartbeat();
-        applyServerResult(result);
-        refreshLiveStatus();
-      } catch {
-        // Keep trying on transient network hiccups
+        if (!cancelled && myGen === sessionGenRef.current) {
+          applyServerResult(result);
+        }
+      } catch (err) {
+        if (cancelled || myGen !== sessionGenRef.current) return;
+        if (err instanceof ChatApiError && err.kind === 'auth') {
+          resetToIdle(err.message);
+          return;
+        }
+        heartbeatFailuresRef.current += 1;
+        const fails = heartbeatFailuresRef.current;
+        nextDelay = Math.min(MAX_HEARTBEAT_BACKOFF_MS, baseInterval * Math.pow(1.6, Math.min(fails, 4)));
+        if (fails >= 2) {
+          setConnectionWarning(
+            err instanceof ChatApiError && err.kind === 'network'
+              ? 'Connection weak — retrying automatically...'
+              : 'Sync briefly delayed — reconnecting...'
+          );
+        }
+      } finally {
+        heartbeatInFlightRef.current = false;
       }
-    }, HEARTBEAT_INTERVAL_MS);
-    return () => window.clearInterval(id);
-  }, [isEligible, phase, applyServerResult, refreshLiveStatus]);
+      schedule(nextDelay);
+    };
+
+    schedule(baseInterval);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [isEligible, phase, applyServerResult, resetToIdle]);
 
   // 1-second UI countdown toward the 3-minute queue timeout
   useEffect(() => {
@@ -257,7 +331,9 @@ export const RandomChatPage: React.FC = () => {
     const tick = () => {
       const left = Math.ceil((expiresAt - Date.now()) / 1000);
       setRemainingSeconds(Math.max(0, left));
-      if (left <= 0) {
+      if (left <= 0 && !timeoutHandledRef.current) {
+        timeoutHandledRef.current = true;
+        sessionGenRef.current += 1;
         chatService.leave('leave');
         setExpiresAt(null);
         setStatusMessage('No members are available right now. Please try again later.');
@@ -286,24 +362,49 @@ export const RandomChatPage: React.FC = () => {
     };
   }, [isEligible]);
 
-  // Scroll to newest message
+  // Scroll only when messages grow or partner starts typing
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, partnerTyping]);
+    const msgGrew = messages.length > prevMsgCountRef.current;
+    const typingStarted = partnerTyping && !prevTypingRef.current;
+    prevMsgCountRef.current = messages.length;
+    prevTypingRef.current = partnerTyping;
+    if (msgGrew || typingStarted) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages.length, partnerTyping]);
 
   const handleStartChat = async (excludeId?: string, reason: 'start' | 'next' = 'start') => {
-    if (!isEligible) return;
+    if (!isEligible || startInFlightRef.current) return;
+    startInFlightRef.current = true;
+    const myGen = ++sessionGenRef.current;
+    const wasConnected = phaseRef.current === 'connected';
     setError('');
     setSessionNotice(null);
+    setConnectionWarning(null);
     setStarting(true);
     try {
       const result = await chatService.startMatch(excludeId, reason);
+      if (myGen !== sessionGenRef.current) return;
       applyServerResult(result);
       refreshLiveStatus();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to start Random Chat right now.');
-      setPhase('idle');
+      if (myGen !== sessionGenRef.current) return;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Random Chat is temporarily busy. Please try again in a moment.';
+      if (reason === 'next' && wasConnected && err instanceof ChatApiError && err.retryable) {
+        addToast({
+          type: 'error',
+          title: 'Could not switch right now',
+          description: msg,
+        });
+      } else {
+        setError(msg);
+        setPhase('idle');
+      }
     } finally {
+      startInFlightRef.current = false;
       setStarting(false);
     }
   };
@@ -330,10 +431,17 @@ export const RandomChatPage: React.FC = () => {
     const value = e.target.value;
     setInputText(value);
     if (phase !== 'connected' || !roomId || !user) return;
-    chatService.setTyping(roomId, user.id, value.trim().length > 0);
+    const isTyping = value.trim().length > 0;
+    if (isTyping !== lastTypingSentRef.current) {
+      lastTypingSentRef.current = isTyping;
+      chatService.setTyping(roomId, user.id, isTyping);
+    }
     if (typingTimeoutRef.current) window.clearTimeout(typingTimeoutRef.current);
     typingTimeoutRef.current = window.setTimeout(() => {
-      chatService.setTyping(roomId, user.id, false);
+      if (lastTypingSentRef.current) {
+        lastTypingSentRef.current = false;
+        chatService.setTyping(roomId, user.id, false);
+      }
     }, 2500);
   };
 
@@ -347,7 +455,10 @@ export const RandomChatPage: React.FC = () => {
       window.clearTimeout(typingTimeoutRef.current);
       typingTimeoutRef.current = null;
     }
-    chatService.setTyping(roomId, user.id, false);
+    if (lastTypingSentRef.current) {
+      lastTypingSentRef.current = false;
+      chatService.setTyping(roomId, user.id, false);
+    }
     try {
       await chatService.sendMessage(roomId, user.id, text);
     } catch (err) {
@@ -525,6 +636,9 @@ export const RandomChatPage: React.FC = () => {
                 <Clock className="h-3.5 w-3.5 text-[#2F7D95]" />
                 Waiting up to {formatClock(remainingSeconds)}
               </p>
+              {connectionWarning && (
+                <p className="mt-2 font-mono text-[11px] text-amber-800">{connectionWarning}</p>
+              )}
               <button
                 type="button"
                 onClick={handleLeave}
@@ -620,6 +734,13 @@ export const RandomChatPage: React.FC = () => {
 
               {/* Messages Area */}
               <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-3.5 bg-[#E8E5D9]/60">
+                {connectionWarning && (
+                  <div className="text-center">
+                    <p className="inline-block font-mono text-[11px] text-amber-900 bg-amber-100/80 border border-amber-800/20 rounded-md px-3 py-1">
+                      {connectionWarning}
+                    </p>
+                  </div>
+                )}
                 <div className="text-center py-1">
                   <p className="inline-block font-mono text-[11px] text-[#4A5D6E] bg-[#F2EFE5] border border-[#0B2238]/15 rounded-md px-3.5 py-1.5">
                     Connected with {partner.fullName} from {partner.city}, {partner.country}. Say

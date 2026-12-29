@@ -13,6 +13,7 @@ const GUEST_QUEUE_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes max search wait
 const GUEST_QUEUE_STALE_MS = 30 * 1000; // Remove waiting guest if no heartbeat for 30s
 const GUEST_ACTIVE_STALE_MS = 35 * 1000; // End room if stranger has no heartbeat for 35s
 const GUEST_LOCK_STALE_MS = 5 * 1000; // Recover lock automatically if a worker crashes
+const GUEST_LOCK_MAX_ATTEMPTS = 8;
 const GUEST_MSG_MAX_LEN = 1000;
 const GUEST_MSG_MIN_GAP_MS = 300;
 const GUEST_MSG_WINDOW_MS = 60 * 1000;
@@ -24,8 +25,43 @@ const guestChatLimiter = rateLimit({
   max: 180,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many guest chat requests. Please wait a moment.' },
+  message: { error: 'Too many guest chat requests. Please wait a moment.', code: 'RATE_LIMIT' },
 });
+
+class GuestQueueBusyError extends Error {
+  readonly code = 'QUEUE_BUSY';
+  constructor(message = 'Matching queue is briefly busy. Please try again in a moment.') {
+    super(message);
+    this.name = 'GuestQueueBusyError';
+  }
+}
+
+function respondGuestChatError(res: Response, routeLabel: string, err: unknown, fallback: string): void {
+  if (err instanceof GuestQueueBusyError) {
+    console.warn(`[guest-chat ${routeLabel}] QUEUE_BUSY`);
+    res.status(503).json({ error: err.message, code: 'QUEUE_BUSY', retryable: true });
+    return;
+  }
+  const msg = err instanceof Error ? err.message : 'unknown';
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes('maxretry') ||
+    lower.includes('timeout') ||
+    lower.includes('unavailable') ||
+    lower.includes('disconnected') ||
+    lower.includes('econnreset')
+  ) {
+    console.warn(`[guest-chat ${routeLabel}] DB_BUSY: ${msg}`);
+    res.status(503).json({
+      error: 'Guest Chat is temporarily busy. Please try again in a moment.',
+      code: 'DB_BUSY',
+      retryable: true,
+    });
+    return;
+  }
+  console.error(`[guest-chat ${routeLabel}] CHAT_ERROR: ${msg}`);
+  res.status(500).json({ error: fallback, code: 'CHAT_ERROR', retryable: true });
+}
 
 interface GuestLockRecord {
   token: string;
@@ -79,10 +115,33 @@ function ensureAdminDb(res: Response): boolean {
   if (!isAdminConfigured || !adminDb) {
     res.status(503).json({
       error: 'Firebase Admin SDK is not configured on this server yet.',
+      code: 'ADMIN_NOT_CONFIGURED',
     });
     return false;
   }
   return true;
+}
+
+function mapGuestMessages(
+  raw: Record<string, RawGuestMessage> | null,
+  uid: string,
+  sinceTs?: number
+): SanitizedGuestMessage[] {
+  if (!raw) return [];
+  const all = Object.entries(raw)
+    .filter(([, m]) => m && typeof m.text === 'string' && typeof m.senderId === 'string')
+    .map(([id, m]) => ({
+      id,
+      isMe: m.senderId === uid,
+      text: m.text!,
+      createdAt: typeof m.createdAt === 'number' ? m.createdAt : Date.now(),
+    }))
+    .sort((a, b) => a.createdAt - b.createdAt);
+
+  if (typeof sinceTs === 'number' && Number.isFinite(sinceTs) && sinceTs > 0) {
+    return all.filter((m) => m.createdAt >= sinceTs);
+  }
+  return all;
 }
 
 async function consumeGuestMessageQuota(
@@ -121,7 +180,7 @@ async function consumeGuestMessageQuota(
 async function acquireGuestMatchLock(): Promise<string | null> {
   if (!adminDb) return null;
   const lockRef = adminDb.ref('guestMatchState/lock');
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  for (let attempt = 0; attempt < GUEST_LOCK_MAX_ATTEMPTS; attempt += 1) {
     const token = randomUUID();
     const res = await lockRef.transaction((current: GuestLockRecord | number | null) => {
       const attemptNow = Date.now();
@@ -140,7 +199,8 @@ async function acquireGuestMatchLock(): Promise<string | null> {
     if (res.committed && val && val.token === token) {
       return token;
     }
-    await new Promise((r) => setTimeout(r, 100 + attempt * 50));
+    const jitter = Math.floor(Math.random() * 40);
+    await new Promise((r) => setTimeout(r, 60 + attempt * 45 + jitter));
   }
   return null;
 }
@@ -163,13 +223,15 @@ async function releaseGuestMatchLock(token: string | null): Promise<void> {
 
 async function closeActiveGuestRoom(
   uid: string,
-  endReason: 'partner_left' | 'partner_disconnected' | 'skipped'
+  endReason: 'partner_left' | 'partner_disconnected' | 'skipped',
+  knownActive?: GuestActiveEntry | null
 ): Promise<string | null> {
   if (!adminDb) return null;
-  const activeSnap = await adminDb.ref(`guestMatchState/active/${uid}`).once('value');
-  const active = activeSnap.val() as GuestActiveEntry | null;
+  const active =
+    knownActive !== undefined
+      ? knownActive
+      : ((await adminDb.ref(`guestMatchState/active/${uid}`).once('value')).val() as GuestActiveEntry | null);
   if (!active?.roomId) {
-    await adminDb.ref(`guestUserActiveRoom/${uid}`).set(null);
     return null;
   }
 
@@ -196,19 +258,22 @@ async function closeActiveGuestRoom(
   return partnerId || null;
 }
 
-async function pruneStaleGuestState(now: number): Promise<Record<string, GuestQueueEntry>> {
-  if (!adminDb) return {};
+async function pruneStaleGuestState(
+  now: number,
+  pruneRateLimits: boolean
+): Promise<{ liveQueue: Record<string, GuestQueueEntry>; liveActive: Record<string, GuestActiveEntry> }> {
+  if (!adminDb) return { liveQueue: {}, liveActive: {} };
   const [queueSnap, activeSnap, rateSnap] = await Promise.all([
     adminDb.ref('guestMatchState/queue').once('value'),
     adminDb.ref('guestMatchState/active').once('value'),
-    adminDb.ref('guestMatchState/rateLimit').once('value'),
+    pruneRateLimits ? adminDb.ref('guestMatchState/rateLimit').once('value') : Promise.resolve(null),
   ]);
 
   const queue = (queueSnap.val() as Record<string, GuestQueueEntry> | null) ?? {};
   const active = (activeSnap.val() as Record<string, GuestActiveEntry> | null) ?? {};
-  const rateLimits = (rateSnap.val() as Record<string, GuestRateLimitRecord> | null) ?? {};
   const updates: Record<string, unknown> = {};
   const liveQueue: Record<string, GuestQueueEntry> = {};
+  const liveActive: Record<string, GuestActiveEntry> = {};
 
   for (const [entryUid, entry] of Object.entries(queue)) {
     if (
@@ -243,12 +308,17 @@ async function pruneStaleGuestState(now: number): Promise<Record<string, GuestQu
         updates[`guestUserActiveRoom/${entry.partnerId}/endReason`] = 'partner_disconnected';
         updates[`guestUserActiveRoom/${entry.partnerId}/updatedAt`] = now;
       }
+    } else {
+      liveActive[activeUid] = entry;
     }
   }
 
-  for (const [rlUid, rl] of Object.entries(rateLimits)) {
-    if (!rl || typeof rl.lastAt !== 'number' || now - rl.lastAt > GUEST_MSG_WINDOW_MS * 2) {
-      updates[`guestMatchState/rateLimit/${rlUid}`] = null;
+  if (rateSnap) {
+    const rateLimits = (rateSnap.val() as Record<string, GuestRateLimitRecord> | null) ?? {};
+    for (const [rlUid, rl] of Object.entries(rateLimits)) {
+      if (!rl || typeof rl.lastAt !== 'number' || now - rl.lastAt > GUEST_MSG_WINDOW_MS * 2) {
+        updates[`guestMatchState/rateLimit/${rlUid}`] = null;
+      }
     }
   }
 
@@ -256,13 +326,14 @@ async function pruneStaleGuestState(now: number): Promise<Record<string, GuestQu
     await adminDb.ref().update(updates);
   }
 
-  return liveQueue;
+  return { liveQueue, liveActive };
 }
 
 async function readGuestRoomSnapshot(
   roomId: string,
   uid: string,
-  partnerId: string
+  partnerId: string,
+  sinceTs?: number
 ): Promise<{ messages: SanitizedGuestMessage[]; partnerTyping: boolean }> {
   if (!adminDb) return { messages: [], partnerTyping: false };
   const [messagesSnap, typingSnap] = await Promise.all([
@@ -272,19 +343,8 @@ async function readGuestRoomSnapshot(
       : Promise.resolve(null),
   ]);
 
-  const raw = (messagesSnap.val() as Record<string, RawGuestMessage> | null) ?? {};
-  const messages: SanitizedGuestMessage[] = Object.entries(raw)
-    .filter(([, m]) => m && typeof m.text === 'string' && typeof m.senderId === 'string')
-    .map(([id, m]) => ({
-      id,
-      isMe: m.senderId === uid,
-      text: m.text!,
-      createdAt: typeof m.createdAt === 'number' ? m.createdAt : Date.now(),
-    }))
-    .sort((a, b) => a.createdAt - b.createdAt);
-
   return {
-    messages,
+    messages: mapGuestMessages(messagesSnap.val() as Record<string, RawGuestMessage> | null, uid, sinceTs),
     partnerTyping: typingSnap ? typingSnap.val() === true : false,
   };
 }
@@ -309,21 +369,13 @@ async function tryMatchGuest(
   if (!adminDb) throw new Error('Admin DB unavailable');
   const lockToken = await acquireGuestMatchLock();
   if (!lockToken) {
-    throw new Error('Matching queue is busy. Please try again.');
+    throw new GuestQueueBusyError();
   }
   try {
     // Capture timestamp strictly AFTER acquiring DB lock
     const now = Date.now();
     let effectiveExcludeId = excludeId;
 
-    if (closeExistingReason) {
-      const prevPartnerId = await closeActiveGuestRoom(uid, closeExistingReason);
-      if (closeExistingReason === 'skipped' && prevPartnerId) {
-        effectiveExcludeId = prevPartnerId;
-      }
-    }
-
-    // Prevent duplicate simultaneous matches if another request paired us while waiting for lock
     const [myActiveEntrySnap, myPointerSnap] = await Promise.all([
       adminDb.ref(`guestMatchState/active/${uid}`).once('value'),
       adminDb.ref(`guestUserActiveRoom/${uid}`).once('value'),
@@ -331,24 +383,29 @@ async function tryMatchGuest(
     const myActiveEntry = myActiveEntrySnap.val() as GuestActiveEntry | null;
     const myPointer = myPointerSnap.val() as GuestRoomPointer | null;
 
-    if (myActiveEntry?.roomId && myPointer?.status === 'active') {
+    if (closeExistingReason) {
+      if (myActiveEntry?.roomId) {
+        const prevPartnerId = await closeActiveGuestRoom(uid, closeExistingReason, myActiveEntry);
+        if (closeExistingReason === 'skipped' && prevPartnerId) {
+          effectiveExcludeId = prevPartnerId;
+        }
+      }
+    } else if (myActiveEntry?.roomId && myPointer?.status === 'active') {
       const roomStatusSnap = await adminDb
         .ref(`guestChatRooms/${myActiveEntry.roomId}/status`)
         .once('value');
       if (roomStatusSnap.val() === 'active') {
-        await adminDb.ref(`guestMatchState/active/${uid}/lastHeartbeatAt`).set(now);
-        const { messages, partnerTyping } = await readGuestRoomSnapshot(
-          myActiveEntry.roomId,
-          uid,
-          myActiveEntry.partnerId
-        );
+        const [, snapshot] = await Promise.all([
+          adminDb.ref(`guestMatchState/active/${uid}/lastHeartbeatAt`).set(now),
+          readGuestRoomSnapshot(myActiveEntry.roomId, uid, myActiveEntry.partnerId),
+        ]);
         return {
           status: 'connected',
           roomId: myActiveEntry.roomId,
           partnerLabel: 'Stranger',
           startedAt: myPointer.startedAt ?? myActiveEntry.joinedAt ?? now,
-          messages,
-          partnerTyping,
+          messages: snapshot.messages,
+          partnerTyping: snapshot.partnerTyping,
         };
       }
       await adminDb.ref().update({
@@ -357,7 +414,10 @@ async function tryMatchGuest(
       });
     }
 
-    const liveQueue = await pruneStaleGuestState(now);
+    const { liveQueue, liveActive } = await pruneStaleGuestState(
+      now,
+      forceJoinQueue && Math.random() < 0.1
+    );
     const existingMyEntry = liveQueue[uid];
     const matchExclude = effectiveExcludeId;
 
@@ -373,6 +433,7 @@ async function tryMatchGuest(
       : candidateIds;
 
     let matchedUid: string | null = null;
+    const staleQueuedIds: Record<string, null> = {};
     for (const candidateUid of orderedCandidates) {
       const candEntry = liveQueue[candidateUid];
       if (!candEntry) continue;
@@ -380,9 +441,9 @@ async function tryMatchGuest(
       if (matchExclude && candidateUid === matchExclude && orderedCandidates.length === 1) {
         if (now - candEntry.joinedAt < 6000) continue;
       }
-      const candActiveSnap = await adminDb.ref(`guestMatchState/active/${candidateUid}`).once('value');
-      if (candActiveSnap.exists()) {
-        await adminDb.ref(`guestMatchState/queue/${candidateUid}`).set(null);
+      // Reuse the liveActive snapshot already fetched inside the lock (no extra RTDB round-trips)
+      if (liveActive[candidateUid]) {
+        staleQueuedIds[`guestMatchState/queue/${candidateUid}`] = null;
         continue;
       }
       matchedUid = candidateUid;
@@ -392,6 +453,7 @@ async function tryMatchGuest(
     if (matchedUid) {
       const roomId = adminDb.ref('guestChatRooms').push().key!;
       await adminDb.ref().update({
+        ...staleQueuedIds,
         [`guestMatchState/queue/${uid}`]: null,
         [`guestMatchState/queue/${matchedUid}`]: null,
         [`guestMatchState/active/${uid}`]: {
@@ -440,12 +502,18 @@ async function tryMatchGuest(
 
     if (!forceJoinQueue) {
       if (!existingMyEntry) {
+        if (Object.keys(staleQueuedIds).length > 0) {
+          await adminDb.ref().update(staleQueuedIds);
+        }
         return {
           status: 'timeout',
           message: 'No strangers are available right now. Please try again later.',
         };
       }
-      await adminDb.ref(`guestMatchState/queue/${uid}/lastHeartbeatAt`).set(now);
+      await adminDb.ref().update({
+        ...staleQueuedIds,
+        [`guestMatchState/queue/${uid}/lastHeartbeatAt`]: now,
+      });
       return {
         status: 'searching',
         joinedAt: existingMyEntry.joinedAt,
@@ -455,7 +523,8 @@ async function tryMatchGuest(
 
     const joinedAt = now;
     const expiresAt = now + GUEST_QUEUE_TIMEOUT_MS;
-    await adminDb.ref().update({
+    const updates: Record<string, unknown> = {
+      ...staleQueuedIds,
       [`guestMatchState/queue/${uid}`]: {
         uid,
         joinedAt,
@@ -463,8 +532,11 @@ async function tryMatchGuest(
         expiresAt,
         ...(matchExclude ? { excludeId: matchExclude } : {}),
       },
-      [`guestUserActiveRoom/${uid}`]: null,
-    });
+    };
+    if (myPointer) {
+      updates[`guestUserActiveRoom/${uid}`] = null;
+    }
+    await adminDb.ref().update(updates);
 
     return { status: 'searching', joinedAt, expiresAt };
   } finally {
@@ -515,8 +587,7 @@ router.get('/status', async (_req, res: Response) => {
       searchingCount,
     });
   } catch (err) {
-    console.error('Error reading guest chat status:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({ error: 'Unable to read guest chat status.' });
+    respondGuestChatError(res, 'status', err, 'Unable to read guest chat status.');
   }
 });
 
@@ -531,8 +602,7 @@ router.post('/start', guestChatLimiter, requireGuestAuth, async (req: Authentica
     const result = await tryMatchGuest(uid, undefined, true, isNext ? 'skipped' : 'partner_left');
     res.json(result);
   } catch (err) {
-    console.error('Error starting guest chat:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({ error: 'Unable to start Guest Chat right now.' });
+    respondGuestChatError(res, 'start', err, 'Unable to start Guest Chat right now.');
   }
 });
 
@@ -541,6 +611,8 @@ router.post('/heartbeat', guestChatLimiter, requireGuestAuth, async (req: Authen
   if (!ensureAdminDb(res) || !adminDb) return;
   const uid = req.user!.uid;
   const now = Date.now();
+  const body = (req.body ?? {}) as { since?: unknown };
+  const sinceTs = typeof body.since === 'number' && Number.isFinite(body.since) ? body.since : undefined;
 
   try {
     const [activeSnap, pointerSnap] = await Promise.all([
@@ -561,16 +633,24 @@ router.post('/heartbeat', guestChatLimiter, requireGuestAuth, async (req: Authen
     }
 
     if (active?.roomId) {
-      const [roomSnap, partnerActiveSnap] = await Promise.all([
+      // Single parallel wave for status, partner heartbeat, messages, and typing
+      const [roomStatusSnap, partnerActiveSnap, messagesSnap, typingSnap] = await Promise.all([
         adminDb.ref(`guestChatRooms/${active.roomId}/status`).once('value'),
         adminDb.ref(`guestMatchState/active/${active.partnerId}`).once('value'),
+        adminDb.ref(`guestChatRooms/${active.roomId}/messages`).limitToLast(100).once('value'),
+        active.partnerId
+          ? adminDb.ref(`guestChatRooms/${active.roomId}/typing/${active.partnerId}`).once('value')
+          : Promise.resolve(null),
       ]);
-      const roomStatus = roomSnap.val() as string | null;
+      const roomStatus = roomStatusSnap.val() as string | null;
       const partnerActive = partnerActiveSnap.val() as GuestActiveEntry | null;
 
       if (roomStatus !== 'active') {
         const endReasonSnap = await adminDb.ref(`guestChatRooms/${active.roomId}/endReason`).once('value');
-        await adminDb.ref(`guestMatchState/active/${uid}`).set(null);
+        await adminDb.ref().update({
+          [`guestMatchState/active/${uid}`]: null,
+          [`guestUserActiveRoom/${uid}`]: null,
+        });
         res.json({
           status: 'ended',
           endReason: typeof endReasonSnap.val() === 'string' ? (endReasonSnap.val() as string) : 'partner_left',
@@ -584,6 +664,9 @@ router.post('/heartbeat', guestChatLimiter, requireGuestAuth, async (req: Authen
         now - partnerActive.lastHeartbeatAt > GUEST_ACTIVE_STALE_MS
       ) {
         const lockToken = await acquireGuestMatchLock();
+        if (!lockToken) {
+          throw new GuestQueueBusyError();
+        }
         try {
           await closeActiveGuestRoom(uid, 'partner_disconnected');
         } finally {
@@ -594,25 +677,21 @@ router.post('/heartbeat', guestChatLimiter, requireGuestAuth, async (req: Authen
       }
 
       await adminDb.ref(`guestMatchState/active/${uid}/lastHeartbeatAt`).set(now);
-      const { messages, partnerTyping } = await readGuestRoomSnapshot(
-        active.roomId,
-        uid,
-        active.partnerId
-      );
 
       res.json({
         status: 'connected',
         roomId: active.roomId,
         partnerLabel: 'Stranger',
         startedAt: pointer?.startedAt ?? active.joinedAt,
-        messages,
-        partnerTyping,
+        messages: mapGuestMessages(messagesSnap.val() as Record<string, RawGuestMessage> | null, uid, sinceTs),
+        partnerTyping: typingSnap ? typingSnap.val() === true : false,
       });
       return;
     }
 
-    const queueSnap = await adminDb.ref(`guestMatchState/queue/${uid}`).once('value');
-    const queueEntry = queueSnap.val() as GuestQueueEntry | null;
+    const queueSnap = await adminDb.ref('guestMatchState/queue').once('value');
+    const allQueue = (queueSnap.val() as Record<string, GuestQueueEntry> | null) ?? {};
+    const queueEntry = allQueue[uid];
 
     if (!queueEntry) {
       res.json({ status: 'idle' });
@@ -628,11 +707,66 @@ router.post('/heartbeat', guestChatLimiter, requireGuestAuth, async (req: Authen
       return;
     }
 
+    // Lock-free fast-path when no other live guest is waiting in the queue.
+    // Conditional transaction guarantees a concurrent match removing our queue entry is never overwritten.
+    const hasOtherLiveCandidate = Object.entries(allQueue).some(
+      ([cid, entry]) =>
+        cid !== uid &&
+        entry &&
+        typeof entry.lastHeartbeatAt === 'number' &&
+        typeof entry.expiresAt === 'number' &&
+        now - entry.lastHeartbeatAt <= GUEST_QUEUE_STALE_MS &&
+        now < entry.expiresAt
+    );
+
+    if (!hasOtherLiveCandidate) {
+      const tx = await adminDb
+        .ref(`guestMatchState/queue/${uid}`)
+        .transaction((current: GuestQueueEntry | null) => {
+          if (!current || typeof current.joinedAt !== 'number') return; // abort if already matched/removed
+          return { ...current, lastHeartbeatAt: now };
+        });
+
+      if (tx.committed) {
+        res.json({
+          status: 'searching',
+          joinedAt: queueEntry.joinedAt,
+          expiresAt: queueEntry.expiresAt,
+        });
+        return;
+      }
+
+      // Queue entry vanished concurrently — check if another guest just matched with us
+      const [recheckActiveSnap, recheckPointerSnap] = await Promise.all([
+        adminDb.ref(`guestMatchState/active/${uid}`).once('value'),
+        adminDb.ref(`guestUserActiveRoom/${uid}`).once('value'),
+      ]);
+      const recheckActive = recheckActiveSnap.val() as GuestActiveEntry | null;
+      const recheckPointer = recheckPointerSnap.val() as GuestRoomPointer | null;
+      if (recheckActive?.roomId && recheckPointer?.status === 'active') {
+        const snapshot = await readGuestRoomSnapshot(
+          recheckActive.roomId,
+          uid,
+          recheckActive.partnerId
+        );
+        res.json({
+          status: 'connected',
+          roomId: recheckActive.roomId,
+          partnerLabel: 'Stranger',
+          startedAt: recheckPointer.startedAt ?? recheckActive.joinedAt ?? now,
+          messages: snapshot.messages,
+          partnerTyping: snapshot.partnerTyping,
+        });
+        return;
+      }
+      res.json({ status: 'idle' });
+      return;
+    }
+
     const result = await tryMatchGuest(uid, queueEntry.excludeId, false);
     res.json(result);
   } catch (err) {
-    console.error('Error syncing guest chat heartbeat:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({ error: 'Unable to sync guest chat session.' });
+    respondGuestChatError(res, 'heartbeat', err, 'Unable to sync guest chat session.');
   }
 });
 
@@ -644,12 +778,12 @@ router.post('/message', guestChatLimiter, requireGuestAuth, async (req: Authenti
   const body = (req.body ?? {}) as { text?: unknown };
 
   if (typeof body.text !== 'string') {
-    res.status(400).json({ error: 'Message text is required.' });
+    res.status(400).json({ error: 'Message text is required.', code: 'BAD_REQUEST' });
     return;
   }
   const text = body.text.trim();
   if (!text || text.length > GUEST_MSG_MAX_LEN) {
-    res.status(400).json({ error: 'Message must be between 1 and 1000 characters.' });
+    res.status(400).json({ error: 'Message must be between 1 and 1000 characters.', code: 'BAD_REQUEST' });
     return;
   }
 
@@ -657,28 +791,28 @@ router.post('/message', guestChatLimiter, requireGuestAuth, async (req: Authenti
     const activeSnap = await adminDb.ref(`guestMatchState/active/${uid}`).once('value');
     const active = activeSnap.val() as GuestActiveEntry | null;
     if (!active?.roomId) {
-      res.status(409).json({ error: 'You are not in an active guest chat session.' });
+      res.status(409).json({ error: 'You are not in an active guest chat session.', code: 'NOT_IN_ROOM' });
       return;
     }
 
-    const roomSnap = await adminDb.ref(`guestChatRooms/${active.roomId}`).once('value');
-    const room = roomSnap.val() as {
-      status?: string;
-      participants?: Record<string, boolean>;
-    } | null;
+    // Read only status & participant flag instead of downloading the entire room message history
+    const [statusSnap, participantSnap] = await Promise.all([
+      adminDb.ref(`guestChatRooms/${active.roomId}/status`).once('value'),
+      adminDb.ref(`guestChatRooms/${active.roomId}/participants/${uid}`).once('value'),
+    ]);
 
-    if (!room || room.status !== 'active' || room.participants?.[uid] !== true) {
-      res.status(403).json({ error: 'This guest chat session has ended.' });
+    if (statusSnap.val() !== 'active' || participantSnap.val() !== true) {
+      res.status(403).json({ error: 'This guest chat session has ended.', code: 'ROOM_ENDED' });
       return;
     }
 
     const quota = await consumeGuestMessageQuota(uid, now);
     if (quota === 'gap') {
-      res.status(429).json({ error: 'Please slow down slightly between messages.' });
+      res.status(429).json({ error: 'Please slow down slightly between messages.', code: 'RATE_LIMIT' });
       return;
     }
     if (quota === 'window') {
-      res.status(429).json({ error: 'Sending messages too quickly. Please wait a moment.' });
+      res.status(429).json({ error: 'Sending messages too quickly. Please wait a moment.', code: 'RATE_LIMIT' });
       return;
     }
 
@@ -704,8 +838,7 @@ router.post('/message', guestChatLimiter, requireGuestAuth, async (req: Authenti
       } satisfies SanitizedGuestMessage,
     });
   } catch (err) {
-    console.error('Error sending guest chat message:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({ error: 'Unable to send your message right now.' });
+    respondGuestChatError(res, 'message', err, 'Unable to send your message right now.');
   }
 });
 
@@ -747,8 +880,7 @@ router.post('/leave', guestChatLimiter, requireGuestAuth, async (req: Authentica
   try {
     const lockToken = await acquireGuestMatchLock();
     if (!lockToken) {
-      res.status(503).json({ error: 'Unable to leave guest chat right now. Please try again.' });
-      return;
+      throw new GuestQueueBusyError('Unable to leave guest chat right now. Please try again.');
     }
     try {
       await adminDb.ref(`guestMatchState/queue/${uid}`).set(null);
@@ -758,8 +890,7 @@ router.post('/leave', guestChatLimiter, requireGuestAuth, async (req: Authentica
     }
     res.json({ ok: true, status: 'idle' });
   } catch (err) {
-    console.error('Error leaving guest chat:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({ error: 'Unable to leave guest chat cleanly.' });
+    respondGuestChatError(res, 'leave', err, 'Unable to leave guest chat cleanly.');
   }
 });
 

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
+  GuestChatApiError,
   guestChatService,
   type GuestChatMatchResponse,
   type GuestChatMessage,
@@ -20,8 +21,9 @@ import {
 type GuestPhase = 'idle' | 'searching' | 'timeout' | 'connected';
 
 const QUEUE_DURATION_MS = 3 * 60 * 1000;
-const SEARCH_POLL_MS = 3500;
-const CONNECTED_POLL_MS = 2500;
+const SEARCH_POLL_MS = 2500;
+const CONNECTED_POLL_MS = 2000;
+const MAX_BACKOFF_MS = 10000;
 
 function formatClock(secondsLeft: number): string {
   const s = Math.max(0, Math.floor(secondsLeft));
@@ -64,8 +66,18 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
   const [remainingSeconds, setRemainingSeconds] = useState<number>(QUEUE_DURATION_MS / 1000);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
+  const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
+
   const phaseRef = useRef<GuestPhase>(phase);
   const roomIdRef = useRef<string | null>(roomId);
+  const sessionGenRef = useRef<number>(0);
+  const heartbeatInFlightRef = useRef<boolean>(false);
+  const heartbeatFailuresRef = useRef<number>(0);
+  const startInFlightRef = useRef<boolean>(false);
+  const timeoutHandledRef = useRef<boolean>(false);
+  const lastMessageTsRef = useRef<number>(0);
+  const prevMsgCountRef = useRef<number>(0);
+  const prevTypingRef = useRef<boolean>(false);
   const typingTimeoutRef = useRef<number | null>(null);
   const lastTypingSentRef = useRef<boolean>(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -86,19 +98,43 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
   }, [onOnlineCountChange]);
 
   const resetToIdle = useCallback((notice?: string) => {
+    sessionGenRef.current += 1;
+    heartbeatFailuresRef.current = 0;
+    timeoutHandledRef.current = false;
+    lastMessageTsRef.current = 0;
+    prevMsgCountRef.current = 0;
+    prevTypingRef.current = false;
     setRoomId(null);
     setMessages([]);
     setStrangerTyping(false);
     setExpiresAt(null);
     setStatusMessage('');
     setInputText('');
+    setConnectionWarning(null);
     lastTypingSentRef.current = false;
     setSessionNotice(notice ?? null);
     setPhase('idle');
   }, []);
 
   const mergeMessages = useCallback((incoming: GuestChatMessage[]) => {
+    if (incoming.length === 0) return;
+    let maxTs = lastMessageTsRef.current;
+    for (const m of incoming) {
+      if (m.createdAt > maxTs) maxTs = m.createdAt;
+    }
+    lastMessageTsRef.current = maxTs;
+
     setMessages((prev) => {
+      const existingIds = new Set(prev.map((m) => m.id));
+      let hasNew = false;
+      for (const m of incoming) {
+        if (!existingIds.has(m.id)) {
+          hasNew = true;
+          break;
+        }
+      }
+      if (!hasNew) return prev;
+
       const byId = new Map<string, GuestChatMessage>();
       for (const m of prev) byId.set(m.id, m);
       for (const m of incoming) byId.set(m.id, m);
@@ -108,25 +144,38 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
 
   const applyServerResult = useCallback(
     (result: GuestChatMatchResponse) => {
+      heartbeatFailuresRef.current = 0;
+      setConnectionWarning(null);
+
       if (result.status === 'connected') {
+        timeoutHandledRef.current = false;
         setError('');
         setSessionNotice(null);
         setStatusMessage('');
         setExpiresAt(null);
         if (roomIdRef.current !== result.roomId || phaseRef.current !== 'connected') {
+          let maxTs = 0;
+          for (const m of result.messages) {
+            if (m.createdAt > maxTs) maxTs = m.createdAt;
+          }
+          lastMessageTsRef.current = maxTs;
+          prevMsgCountRef.current = result.messages.length;
+          prevTypingRef.current = result.partnerTyping;
           setRoomId(result.roomId);
           setMessages(result.messages);
           setStrangerTyping(result.partnerTyping);
           setPhase('connected');
         } else {
           mergeMessages(result.messages);
-          setStrangerTyping(result.partnerTyping);
+          setStrangerTyping((prev) => (prev === result.partnerTyping ? prev : result.partnerTyping));
         }
         return;
       }
       if (result.status === 'searching') {
+        timeoutHandledRef.current = false;
+        lastMessageTsRef.current = 0;
         setRoomId(null);
-        setMessages([]);
+        setMessages((prev) => (prev.length === 0 ? prev : []));
         setStrangerTyping(false);
         setExpiresAt(result.expiresAt);
         setStatusMessage('Nobody is online right now. Please wait while we search for someone.');
@@ -134,6 +183,9 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
         return;
       }
       if (result.status === 'timeout') {
+        timeoutHandledRef.current = true;
+        sessionGenRef.current += 1;
+        lastMessageTsRef.current = 0;
         setExpiresAt(null);
         setRoomId(null);
         setMessages([]);
@@ -153,21 +205,64 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
     [mergeMessages, resetToIdle]
   );
 
-  // Heartbeat loop while searching or connected (syncs matches, messages, typing & disconnects)
+  // Non-overlapping chained setTimeout heartbeat loop with exponential backoff on transient errors
   useEffect(() => {
     if (phase !== 'searching' && phase !== 'connected') return;
-    const intervalMs = phase === 'connected' ? CONNECTED_POLL_MS : SEARCH_POLL_MS;
-    const id = window.setInterval(async () => {
-      try {
-        const result = await guestChatService.heartbeat();
-        applyServerResult(result);
-        refreshStatus();
-      } catch {
-        // Retry automatically on transient network drops
+    let cancelled = false;
+    let timerId: number | null = null;
+    const baseInterval = phase === 'connected' ? CONNECTED_POLL_MS : SEARCH_POLL_MS;
+    const myGen = sessionGenRef.current;
+
+    const schedule = (delayMs: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(runPoll, delayMs);
+    };
+
+    const runPoll = async () => {
+      if (cancelled || myGen !== sessionGenRef.current) return;
+      if (heartbeatInFlightRef.current || startInFlightRef.current) {
+        schedule(600);
+        return;
       }
-    }, intervalMs);
-    return () => window.clearInterval(id);
-  }, [phase, applyServerResult, refreshStatus]);
+      heartbeatInFlightRef.current = true;
+      let nextDelay = baseInterval;
+      try {
+        const since =
+          phaseRef.current === 'connected' && lastMessageTsRef.current > 0
+            ? Math.max(0, lastMessageTsRef.current - 500)
+            : undefined;
+        const result = await guestChatService.heartbeat(since);
+        if (!cancelled && myGen === sessionGenRef.current) {
+          applyServerResult(result);
+        }
+      } catch (err) {
+        if (cancelled || myGen !== sessionGenRef.current) return;
+        if (err instanceof GuestChatApiError && err.kind === 'auth') {
+          resetToIdle(err.message);
+          return;
+        }
+        heartbeatFailuresRef.current += 1;
+        const fails = heartbeatFailuresRef.current;
+        nextDelay = Math.min(MAX_BACKOFF_MS, baseInterval * Math.pow(1.6, Math.min(fails, 4)));
+        if (fails >= 2) {
+          setConnectionWarning(
+            err instanceof GuestChatApiError && err.kind === 'network'
+              ? 'Connection weak — retrying automatically...'
+              : 'Chat sync is briefly delayed — reconnecting...'
+          );
+        }
+      } finally {
+        heartbeatInFlightRef.current = false;
+      }
+      schedule(nextDelay);
+    };
+
+    schedule(baseInterval);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [phase, applyServerResult, resetToIdle]);
 
   // 1-second countdown toward the 3-minute queue timeout
   useEffect(() => {
@@ -175,7 +270,9 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
     const tick = () => {
       const left = Math.ceil((expiresAt - Date.now()) / 1000);
       setRemainingSeconds(Math.max(0, left));
-      if (left <= 0) {
+      if (left <= 0 && !timeoutHandledRef.current) {
+        timeoutHandledRef.current = true;
+        sessionGenRef.current += 1;
         guestChatService.leave('leave');
         setExpiresAt(null);
         setStatusMessage('No strangers are available right now. Please try again later.');
@@ -204,23 +301,49 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
     };
   }, []);
 
-  // Scroll to newest message
+  // Scroll only when a new message arrives or stranger starts typing (avoid poll scroll-jacking)
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, strangerTyping]);
+    const msgGrew = messages.length > prevMsgCountRef.current;
+    const typingStarted = strangerTyping && !prevTypingRef.current;
+    prevMsgCountRef.current = messages.length;
+    prevTypingRef.current = strangerTyping;
+    if (msgGrew || typingStarted) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages.length, strangerTyping]);
 
   const handleStart = async (reason: 'start' | 'next' = 'start') => {
+    if (startInFlightRef.current) return;
+    startInFlightRef.current = true;
+    const myGen = ++sessionGenRef.current;
+    const wasConnected = phaseRef.current === 'connected';
     setError('');
     setSessionNotice(null);
+    setConnectionWarning(null);
     setStarting(true);
     try {
       const result = await guestChatService.startMatch(reason);
+      if (myGen !== sessionGenRef.current) return;
       applyServerResult(result);
       refreshStatus();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to start Guest Chat right now.');
-      setPhase('idle');
+      if (myGen !== sessionGenRef.current) return;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Guest Chat is temporarily busy. Please try again in a moment.';
+      if (reason === 'next' && wasConnected && err instanceof GuestChatApiError && err.retryable) {
+        addToast({
+          type: 'error',
+          title: 'Could not switch right now',
+          description: msg,
+        });
+      } else {
+        setError(msg);
+        setPhase('idle');
+      }
     } finally {
+      startInFlightRef.current = false;
       setStarting(false);
     }
   };
@@ -268,6 +391,7 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
     try {
       const saved = await guestChatService.sendMessage(text);
       mergeMessages([saved]);
+      setConnectionWarning(null);
     } catch (err) {
       setInputText(text);
       addToast({
@@ -350,6 +474,9 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
           <Clock className="h-3.5 w-3.5 text-[#2F7D95]" />
           Waiting up to {formatClock(remainingSeconds)}
         </p>
+        {connectionWarning && (
+          <p className="mt-2 font-mono text-[11px] text-amber-800">{connectionWarning}</p>
+        )}
         <button
           type="button"
           onClick={handleLeave}
@@ -439,6 +566,13 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
 
       {/* Messages Area */}
       <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-3.5 bg-[#E8E5D9]/60">
+        {connectionWarning && (
+          <div className="text-center">
+            <p className="inline-block font-mono text-[11px] text-amber-900 bg-amber-100/80 border border-amber-800/20 rounded-md px-3 py-1">
+              {connectionWarning}
+            </p>
+          </div>
+        )}
         <div className="text-center py-1">
           <p className="inline-block font-mono text-[11px] text-[#4A5D6E] bg-[#F2EFE5] border border-[#0B2238]/15 rounded-md px-3.5 py-1.5">
             You are chatting anonymously with a Stranger. Say hello!

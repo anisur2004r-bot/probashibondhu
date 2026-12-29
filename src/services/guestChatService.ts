@@ -27,32 +27,83 @@ export type GuestChatMatchResponse =
   | { status: 'ended'; endReason: string }
   | { status: 'idle' };
 
-function mapGuestAuthError(err: unknown): string {
+export type GuestChatErrorKind =
+  | 'network'
+  | 'timeout'
+  | 'auth'
+  | 'forbidden'
+  | 'rate_limit'
+  | 'server_busy'
+  | 'server';
+
+export class GuestChatApiError extends Error {
+  readonly kind: GuestChatErrorKind;
+  readonly status?: number;
+  readonly code?: string;
+  readonly retryable: boolean;
+
+  constructor(
+    message: string,
+    kind: GuestChatErrorKind,
+    options?: { status?: number; code?: string; retryable?: boolean }
+  ) {
+    super(message);
+    this.name = 'GuestChatApiError';
+    this.kind = kind;
+    this.status = options?.status;
+    this.code = options?.code;
+    this.retryable =
+      options?.retryable ??
+      (kind === 'network' || kind === 'timeout' || kind === 'server_busy' || kind === 'server');
+  }
+}
+
+const REQUEST_TIMEOUT_MS = 12000;
+
+function mapGuestAuthError(err: unknown): GuestChatApiError {
   const code =
     typeof err === 'object' && err !== null && 'code' in err
       ? String((err as { code: unknown }).code)
       : '';
 
   if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
-    return 'Anonymous Guest Chat is not enabled yet. Please enable Anonymous sign-in in Firebase Console (Authentication → Sign-in method).';
+    return new GuestChatApiError(
+      'Anonymous Guest Chat is not enabled yet. Please enable Anonymous sign-in in Firebase Console (Authentication → Sign-in method).',
+      'forbidden',
+      { code, retryable: false }
+    );
   }
   if (code === 'auth/network-request-failed') {
-    return 'Network error while starting Guest Chat. Please check your connection.';
+    return new GuestChatApiError(
+      'Network error while starting Guest Chat. Please check your connection.',
+      'network',
+      { code, retryable: true }
+    );
   }
   if (code === 'auth/too-many-requests') {
-    return 'Too many guest session attempts. Please wait a moment and try again.';
+    return new GuestChatApiError(
+      'Too many guest session attempts. Please wait a moment and try again.',
+      'rate_limit',
+      { code, retryable: true }
+    );
   }
-  return 'Unable to start an anonymous guest session right now. Please try again.';
+  return new GuestChatApiError(
+    'Unable to start an anonymous guest session right now. Please try again.',
+    'auth',
+    { code, retryable: false }
+  );
 }
 
-async function ensureAnonymousGuestToken(): Promise<string> {
+async function ensureAnonymousGuestToken(forceRefresh = false): Promise<string> {
   if (!isFirebaseConfigured || !auth) {
-    throw new Error('Firebase is not configured.');
+    throw new GuestChatApiError('Firebase is not configured.', 'server', { retryable: false });
   }
 
   let current = auth.currentUser;
   if (current && !current.isAnonymous) {
-    throw new Error('Please use Member Chat while signed in.');
+    throw new GuestChatApiError('Please use Member Chat while signed in.', 'forbidden', {
+      retryable: false,
+    });
   }
 
   if (!current) {
@@ -60,21 +111,60 @@ async function ensureAnonymousGuestToken(): Promise<string> {
       const cred = await signInAnonymously(auth);
       current = cred.user;
     } catch (err) {
-      throw new Error(mapGuestAuthError(err));
+      throw mapGuestAuthError(err);
     }
   }
 
-  return getIdToken(current);
+  try {
+    return await getIdToken(current, forceRefresh);
+  } catch (err) {
+    throw mapGuestAuthError(err);
+  }
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new GuestChatApiError(
+        'The server took too long to respond. Please try again.',
+        'timeout',
+        { retryable: true }
+      );
+    }
+    throw new GuestChatApiError(
+      'Connection interrupted. Please check your internet connection.',
+      'network',
+      { retryable: true }
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 async function guestApiFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const token = await ensureAnonymousGuestToken();
+  const token = await ensureAnonymousGuestToken(false);
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return fetch(`${API_BASE_URL}${path}`, { ...init, headers });
+
+  const res = await fetchWithTimeout(`${API_BASE_URL}${path}`, { ...init, headers });
+  if (res.status === 401 && auth?.currentUser?.isAnonymous) {
+    // Retry once with a force-refreshed anonymous ID token
+    const freshToken = await ensureAnonymousGuestToken(true);
+    const retryHeaders = new Headers(init.headers);
+    retryHeaders.set('Authorization', `Bearer ${freshToken}`);
+    if (init.body && !retryHeaders.has('Content-Type')) {
+      retryHeaders.set('Content-Type', 'application/json');
+    }
+    return fetchWithTimeout(`${API_BASE_URL}${path}`, { ...init, headers: retryHeaders });
+  }
+  return res;
 }
 
 async function readGuestJson<T>(res: Response, fallbackError: string): Promise<T> {
@@ -82,10 +172,48 @@ async function readGuestJson<T>(res: Response, fallbackError: string): Promise<T
   try {
     body = (await res.json()) as Record<string, unknown>;
   } catch {
-    // Non-JSON response
+    // Non-JSON response (e.g. proxy 502/504 HTML page)
   }
   if (!res.ok) {
-    throw new Error(typeof body.error === 'string' ? body.error : fallbackError);
+    const rawMsg = typeof body.error === 'string' && body.error.trim() ? body.error.trim() : '';
+    const code = typeof body.code === 'string' ? body.code : undefined;
+    const isGenericInternal = rawMsg.toLowerCase() === 'internal server error.';
+
+    if (res.status === 401) {
+      throw new GuestChatApiError(
+        'Your guest session expired. Please click Start Chat to reconnect.',
+        'auth',
+        { status: res.status, code, retryable: false }
+      );
+    }
+    if (res.status === 403) {
+      throw new GuestChatApiError(rawMsg || fallbackError, 'forbidden', {
+        status: res.status,
+        code,
+        retryable: false,
+      });
+    }
+    if (res.status === 429) {
+      throw new GuestChatApiError(
+        rawMsg || 'Too many requests. Please wait a moment and try again.',
+        'rate_limit',
+        { status: res.status, code, retryable: true }
+      );
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new GuestChatApiError(
+        !isGenericInternal && rawMsg
+          ? rawMsg
+          : 'Guest Chat is briefly busy. Please try again in a moment.',
+        'server_busy',
+        { status: res.status, code, retryable: true }
+      );
+    }
+    throw new GuestChatApiError(
+      !isGenericInternal && rawMsg ? rawMsg : fallbackError,
+      'server',
+      { status: res.status, code, retryable: true }
+    );
   }
   return body as T;
 }
@@ -94,7 +222,7 @@ export const guestChatService = {
   async getLiveStatus(): Promise<GuestChatStatusResponse | null> {
     if (!isFirebaseConfigured) return null;
     try {
-      const res = await fetch(`${API_BASE_URL}/api/guest-chat/status`, {
+      const res = await fetchWithTimeout(`${API_BASE_URL}/api/guest-chat/status`, {
         headers: { Accept: 'application/json' },
       });
       if (!res.ok) return null;
@@ -113,13 +241,17 @@ export const guestChatService = {
       method: 'POST',
       body: JSON.stringify({ reason }),
     });
-    return readGuestJson<GuestChatMatchResponse>(res, 'Unable to start Guest Chat right now.');
+    return readGuestJson<GuestChatMatchResponse>(
+      res,
+      'Guest Chat is temporarily busy. Please try again in a moment.'
+    );
   },
 
-  async heartbeat(): Promise<GuestChatMatchResponse> {
+  async heartbeat(since?: number): Promise<GuestChatMatchResponse> {
+    const payload = typeof since === 'number' && Number.isFinite(since) ? { since } : {};
     const res = await guestApiFetch('/api/guest-chat/heartbeat', {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify(payload),
     });
     return readGuestJson<GuestChatMatchResponse>(res, 'Unable to sync guest chat session.');
   },

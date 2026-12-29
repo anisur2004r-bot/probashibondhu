@@ -54,6 +54,79 @@ export interface UserActiveRoomRecord {
   updatedAt?: number;
 }
 
+export type ChatErrorKind =
+  | 'network'
+  | 'timeout'
+  | 'auth'
+  | 'forbidden'
+  | 'rate_limit'
+  | 'server_busy'
+  | 'server';
+
+export class ChatApiError extends Error {
+  readonly kind: ChatErrorKind;
+  readonly status?: number;
+  readonly code?: string;
+  readonly retryable: boolean;
+
+  constructor(
+    message: string,
+    kind: ChatErrorKind,
+    options?: { status?: number; code?: string; retryable?: boolean }
+  ) {
+    super(message);
+    this.name = 'ChatApiError';
+    this.kind = kind;
+    this.status = options?.status;
+    this.code = options?.code;
+    this.retryable =
+      options?.retryable ??
+      (kind === 'network' || kind === 'timeout' || kind === 'server_busy' || kind === 'server');
+  }
+}
+
+const CHAT_REQUEST_TIMEOUT_MS = 12000;
+
+async function memberChatFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const run = async (forceRefresh: boolean): Promise<Response> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), CHAT_REQUEST_TIMEOUT_MS);
+    try {
+      if (forceRefresh && isFirebaseConfigured && auth?.currentUser && !auth.currentUser.isAnonymous) {
+        const freshToken = await getIdToken(auth.currentUser, true);
+        const headers = new Headers(init.headers);
+        headers.set('Authorization', `Bearer ${freshToken}`);
+        if (init.body && !headers.has('Content-Type')) {
+          headers.set('Content-Type', 'application/json');
+        }
+        return await fetch(`${API_BASE_URL}${path}`, { ...init, headers, signal: controller.signal });
+      }
+      return await authenticatedApiFetch(path, { ...init, signal: controller.signal });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new ChatApiError(
+          'The server took too long to respond. Please try again.',
+          'timeout',
+          { retryable: true }
+        );
+      }
+      throw new ChatApiError(
+        'Connection interrupted. Please check your internet connection.',
+        'network',
+        { retryable: true }
+      );
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const res = await run(false);
+  if (res.status === 401 && isFirebaseConfigured && auth?.currentUser && !auth.currentUser.isAnonymous) {
+    return run(true);
+  }
+  return res;
+}
+
 async function readJson<T>(res: Response, fallbackError: string): Promise<T> {
   let body: Record<string, unknown> = {};
   try {
@@ -62,7 +135,45 @@ async function readJson<T>(res: Response, fallbackError: string): Promise<T> {
     // Non-JSON error response
   }
   if (!res.ok) {
-    throw new Error(typeof body.error === 'string' ? body.error : fallbackError);
+    const rawMsg = typeof body.error === 'string' && body.error.trim() ? body.error.trim() : '';
+    const code = typeof body.code === 'string' ? body.code : undefined;
+    const isGenericInternal = rawMsg.toLowerCase() === 'internal server error.';
+
+    if (res.status === 401) {
+      throw new ChatApiError(
+        'Your session expired. Please sign in again to continue.',
+        'auth',
+        { status: res.status, code, retryable: false }
+      );
+    }
+    if (res.status === 403) {
+      throw new ChatApiError(rawMsg || fallbackError, 'forbidden', {
+        status: res.status,
+        code,
+        retryable: false,
+      });
+    }
+    if (res.status === 429) {
+      throw new ChatApiError(
+        rawMsg || 'Too many requests. Please wait a moment and try again.',
+        'rate_limit',
+        { status: res.status, code, retryable: true }
+      );
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new ChatApiError(
+        !isGenericInternal && rawMsg
+          ? rawMsg
+          : 'Random Chat is briefly busy. Please try again in a moment.',
+        'server_busy',
+        { status: res.status, code, retryable: true }
+      );
+    }
+    throw new ChatApiError(
+      !isGenericInternal && rawMsg ? rawMsg : fallbackError,
+      'server',
+      { status: res.status, code, retryable: true }
+    );
   }
   return body as T;
 }
@@ -70,9 +181,12 @@ async function readJson<T>(res: Response, fallbackError: string): Promise<T> {
 export const chatService = {
   async getLiveStatus(): Promise<ChatStatusResponse | null> {
     if (!isFirebaseConfigured) return null;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), CHAT_REQUEST_TIMEOUT_MS);
     try {
       const res = await fetch(`${API_BASE_URL}/api/chat/status`, {
         headers: { Accept: 'application/json' },
+        signal: controller.signal,
       });
       if (!res.ok) return null;
       const data = (await res.json()) as Partial<ChatStatusResponse>;
@@ -82,22 +196,27 @@ export const chatService = {
       };
     } catch {
       return null;
+    } finally {
+      window.clearTimeout(timer);
     }
   },
 
   async startMatch(excludeId?: string, reason?: 'start' | 'next'): Promise<ChatMatchResponse> {
-    const res = await authenticatedApiFetch('/api/chat/start', {
+    const res = await memberChatFetch('/api/chat/start', {
       method: 'POST',
       body: JSON.stringify({
         ...(excludeId ? { excludeId } : {}),
         ...(reason ? { reason } : {}),
       }),
     });
-    return readJson<ChatMatchResponse>(res, 'Unable to start Random Chat right now.');
+    return readJson<ChatMatchResponse>(
+      res,
+      'Random Chat is temporarily busy. Please try again in a moment.'
+    );
   },
 
   async heartbeat(): Promise<ChatMatchResponse> {
-    const res = await authenticatedApiFetch('/api/chat/heartbeat', {
+    const res = await memberChatFetch('/api/chat/heartbeat', {
       method: 'POST',
       body: JSON.stringify({}),
     });
@@ -106,7 +225,7 @@ export const chatService = {
 
   async leave(reason: 'leave' | 'disconnect' | 'next' = 'leave'): Promise<void> {
     try {
-      await authenticatedApiFetch('/api/chat/leave', {
+      await memberChatFetch('/api/chat/leave', {
         method: 'POST',
         body: JSON.stringify({ reason }),
       });
