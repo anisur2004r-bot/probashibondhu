@@ -594,10 +594,13 @@ export const RandomChatPage: React.FC = () => {
                       {partner.verificationStatus === 'verified' && <VerificationBadge />}
                     </div>
                     <p className="font-mono text-[11px] text-[#4A5D6E] truncate">
-                      <span aria-hidden="true" className="mr-1">
-                        {getCountryFlag(partner.countryCode)}
-                      </span>
-                      {partner.city}, {partner.country}
+                      {partner.countryCode && (
+                        <span aria-hidden="true" className="mr-1">
+                          {getCountryFlag(partner.countryCode)}
+                        </span>
+                      )}
+                      {[partner.city, partner.country].filter(Boolean).join(', ') ||
+                        'Location not set'}
                       {partner.homeDistrict ? ` · From ${partner.homeDistrict}` : ''}
                     </p>
                   </div>

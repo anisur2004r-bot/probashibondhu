@@ -250,12 +250,8 @@ function validateAvatarDataUrl(
     };
   }
   const base64Payload = match[2];
-  let byteLength = 0;
-  try {
-    byteLength = Buffer.from(base64Payload, 'base64').length;
-  } catch {
-    return { ok: false, error: 'Invalid base64 image encoding.' };
-  }
+  const padding = base64Payload.endsWith('==') ? 2 : base64Payload.endsWith('=') ? 1 : 0;
+  const byteLength = Math.max(0, Math.floor((base64Payload.length * 3) / 4) - padding);
   if (byteLength === 0 || byteLength > MAX_AVATAR_BYTES) {
     return {
       ok: false,
@@ -821,6 +817,50 @@ export default async (req: Request): Promise<Response> => {
       ]);
 
       if (!pubSnap.exists()) {
+        if (tokenEmailVerified) {
+          const rawDisplay =
+            typeof user.name === 'string' && user.name.trim()
+              ? user.name.trim()
+              : tokenEmail.split('@')[0]?.replace(/[._-]+/g, ' ').trim() || 'Member';
+          const fullName = rawDisplay.slice(0, 80);
+          const now = Date.now();
+          const autoPublic: PublicProfileRecord = {
+            fullName,
+            country: '',
+            countryCode: '',
+            city: '',
+            homeDistrict: '',
+            aboutMe: '',
+            avatarTone: DEFAULT_AVATAR_TONE,
+            hasAvatar: false,
+            joinedAt: now,
+            verificationStatus: 'pending',
+            accountStatus: 'active',
+            emailVerified: true,
+          };
+          const autoPrivate: PrivateProfileRecord = {
+            email: tokenEmail,
+            homeDistrict: '',
+            locationCheckStatus: 'pending',
+            createdAt: now,
+            updatedAt: now,
+            settings: DEFAULT_SETTINGS,
+          };
+          await adminDb.ref().update({
+            [`publicProfiles/${uid}`]: autoPublic,
+            [`privateProfiles/${uid}`]: autoPrivate,
+          });
+          return jsonRes(200, {
+            exists: true,
+            uid,
+            email: tokenEmail,
+            emailVerified: true,
+            publicProfile: autoPublic,
+            privateProfile: autoPrivate,
+            avatarDataUrl: null,
+          }, echo);
+        }
+
         return jsonRes(200, { exists: false, email: tokenEmail, emailVerified: tokenEmailVerified }, echo);
       }
 
@@ -1299,4 +1339,8 @@ export default async (req: Request): Promise<Response> => {
     console.error('Netlify API error:', err instanceof Error ? err.message : 'unknown');
     return jsonRes(500, { error: 'Internal server error.' }, echo);
   }
+};
+
+export const config = {
+  path: '/api/*',
 };

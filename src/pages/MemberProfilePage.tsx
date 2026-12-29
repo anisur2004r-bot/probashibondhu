@@ -161,10 +161,12 @@ export const MemberProfilePage: React.FC<MemberProfilePageProps> = ({
                     {member.verificationStatus === 'verified' && <VerificationBadge size="md" />}
                   </div>
                   <p className="text-sm text-[#4A5D6E] mt-0.5">
-                    <span aria-hidden="true" className="mr-1.5">
-                      {getCountryFlag(member.countryCode)}
-                    </span>
-                    {member.city}, {member.country}
+                    {member.countryCode && (
+                      <span aria-hidden="true" className="mr-1.5">
+                        {getCountryFlag(member.countryCode)}
+                      </span>
+                    )}
+                    {[member.city, member.country].filter(Boolean).join(', ') || 'Location not set'}
                   </p>
                 </div>
               </div>
@@ -234,7 +236,7 @@ export const MemberProfilePage: React.FC<MemberProfilePageProps> = ({
                       Current Location
                     </p>
                     <p className="text-sm font-medium text-[#0B2238]">
-                      {member.city}, {member.country}
+                      {[member.city, member.country].filter(Boolean).join(', ') || 'Location not set'}
                     </p>
                   </div>
                 </div>

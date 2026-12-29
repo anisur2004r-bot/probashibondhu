@@ -183,6 +183,51 @@ router.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Response) 
     ]);
 
     if (!pubSnap.exists()) {
+      if (tokenEmailVerified) {
+        const rawDisplay =
+          typeof req.user!.name === 'string' && req.user!.name.trim()
+            ? req.user!.name.trim()
+            : tokenEmail.split('@')[0]?.replace(/[._-]+/g, ' ').trim() || 'Member';
+        const fullName = rawDisplay.slice(0, 80);
+        const now = Date.now();
+        const autoPublic: PublicProfileRecord = {
+          fullName,
+          country: '',
+          countryCode: '',
+          city: '',
+          homeDistrict: '',
+          aboutMe: '',
+          avatarTone: DEFAULT_AVATAR_TONE,
+          hasAvatar: false,
+          joinedAt: now,
+          verificationStatus: 'pending',
+          accountStatus: 'active',
+          emailVerified: true,
+        };
+        const autoPrivate: PrivateProfileRecord = {
+          email: tokenEmail,
+          homeDistrict: '',
+          locationCheckStatus: 'pending',
+          createdAt: now,
+          updatedAt: now,
+          settings: DEFAULT_SETTINGS,
+        };
+        await adminDb.ref().update({
+          [`publicProfiles/${uid}`]: autoPublic,
+          [`privateProfiles/${uid}`]: autoPrivate,
+        });
+        res.json({
+          exists: true,
+          uid,
+          email: tokenEmail,
+          emailVerified: true,
+          publicProfile: autoPublic,
+          privateProfile: autoPrivate,
+          avatarDataUrl: null,
+        });
+        return;
+      }
+
       res.json({
         exists: false,
         email: tokenEmail,

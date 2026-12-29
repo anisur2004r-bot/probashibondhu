@@ -23,10 +23,17 @@ export const ProfileSettingsPage: React.FC = () => {
 
   const countryList = useMemo(() => Object.keys(COUNTRIES_AND_CITIES).sort(), []);
 
+  const defaultCountry = countryList.includes(activeUser.country)
+    ? activeUser.country
+    : 'United Kingdom';
+  const defaultCity =
+    activeUser.city || COUNTRIES_AND_CITIES[defaultCountry]?.cities[0] || 'London';
+  const defaultDistrict = activeUser.homeDistrict || BANGLADESH_DISTRICTS[0] || 'Dhaka';
+
   const [fullName, setFullName] = useState(activeUser.fullName);
-  const [country, setCountry] = useState(activeUser.country);
-  const [city, setCity] = useState(activeUser.city);
-  const [homeDistrict, setHomeDistrict] = useState(activeUser.homeDistrict);
+  const [country, setCountry] = useState(defaultCountry);
+  const [city, setCity] = useState(defaultCity);
+  const [homeDistrict, setHomeDistrict] = useState(defaultDistrict);
   const [aboutMe, setAboutMe] = useState(activeUser.aboutMe);
   const [avatarUrl, setAvatarUrl] = useState<string | undefined>(activeUser.avatarUrl);
 
@@ -37,13 +44,20 @@ export const ProfileSettingsPage: React.FC = () => {
 
   // Keep local form values in sync whenever live user profile loads or updates
   useEffect(() => {
+    const nextCountry = countryList.includes(activeUser.country)
+      ? activeUser.country
+      : 'United Kingdom';
+    const nextCity =
+      activeUser.city || COUNTRIES_AND_CITIES[nextCountry]?.cities[0] || 'London';
+    const nextDistrict = activeUser.homeDistrict || BANGLADESH_DISTRICTS[0] || 'Dhaka';
     setFullName(activeUser.fullName);
-    setCountry(activeUser.country);
-    setCity(activeUser.city);
-    setHomeDistrict(activeUser.homeDistrict);
+    setCountry(nextCountry);
+    setCity(nextCity);
+    setHomeDistrict(nextDistrict);
     setAboutMe(activeUser.aboutMe);
     setAvatarUrl(activeUser.avatarUrl);
   }, [
+    countryList,
     activeUser.id,
     activeUser.fullName,
     activeUser.country,

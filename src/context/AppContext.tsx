@@ -267,6 +267,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? await hydrateUserProfile(authenticated)
         : authenticated;
       setUser(nextUser);
+      if (isFirebaseConfigured) {
+        refreshMembers();
+        refreshGlobalStats();
+      }
       addToast({
         type: 'success',
         title: `Welcome back, ${nextUser.fullName.split(' ')[0]}`,
@@ -484,6 +488,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const nextAboutMe = (updates.aboutMe ?? user.aboutMe).trim();
 
         if (!user.profileInitialized) {
+          const validDataAvatar =
+            typeof updates.avatarUrl === 'string' && updates.avatarUrl.startsWith('data:image/')
+              ? updates.avatarUrl
+              : undefined;
           const initialized = await memberService.initProfile({
             fullName: nextFullName,
             country: nextCountry,
@@ -491,7 +499,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             city: nextCity,
             homeDistrict: nextDistrict,
             aboutMe: nextAboutMe,
-            avatarDataUrl: updates.avatarUrl,
+            avatarDataUrl: validDataAvatar,
           });
           setUser((prev) =>
             prev

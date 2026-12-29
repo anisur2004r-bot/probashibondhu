@@ -98,15 +98,29 @@ export function mapPublicProfileToMember(uid: string, raw: RemotePublicProfile):
 }
 
 async function readApiJson<T>(res: Response, fallbackError: string): Promise<T> {
-  let payload: Record<string, unknown> = {};
-  try {
-    payload = (await res.json()) as Record<string, unknown>;
-  } catch {
-    // Non-JSON error response
+  const contentType = res.headers.get('content-type') ?? '';
+  let payload: Record<string, unknown> | null = null;
+  if (contentType.includes('application/json')) {
+    try {
+      payload = (await res.json()) as Record<string, unknown>;
+    } catch {
+      payload = null;
+    }
   }
+
   if (!res.ok) {
-    throw new Error(typeof payload.error === 'string' ? payload.error : fallbackError);
+    if (payload && typeof payload.error === 'string' && payload.error.trim()) {
+      throw new Error(payload.error);
+    }
+    throw new Error(`${fallbackError} (HTTP ${res.status} — API server unavailable or misconfigured.)`);
   }
+
+  if (!payload) {
+    throw new Error(
+      `${fallbackError} (API endpoint returned HTML instead of JSON. Please verify Netlify Functions deployment.)`
+    );
+  }
+
   return payload as T;
 }
 

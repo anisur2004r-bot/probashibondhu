@@ -377,7 +377,7 @@ export const MembersPage: React.FC<MembersPageProps> = ({
                   </div>
 
                   <p className="mt-1 text-sm text-[#4A5D6E] truncate">
-                    {member.city}, {member.country}
+                    {[member.city, member.country].filter(Boolean).join(', ') || 'Location not set'}
                   </p>
                   <p className="mt-1 font-mono text-[11px] text-[#4A5D6E]/85 truncate">
                     {member.homeDistrict ? `From ${member.homeDistrict} · ` : ''}Joined{' '}
@@ -423,10 +423,12 @@ export const MembersPage: React.FC<MembersPageProps> = ({
                       )}
                     </div>
                     <p className="text-sm text-[#4A5D6E] truncate mt-0.5">
-                      <span aria-hidden="true" className="mr-1.5">
-                        {getCountryFlag(member.countryCode)}
-                      </span>
-                      {member.city}, {member.country}
+                      {member.countryCode && (
+                        <span aria-hidden="true" className="mr-1.5">
+                          {getCountryFlag(member.countryCode)}
+                        </span>
+                      )}
+                      {[member.city, member.country].filter(Boolean).join(', ') || 'Location not set'}
                       {member.homeDistrict && (
                         <>
                           <span aria-hidden="true" className="mx-2 text-[#0B2238]/25">
