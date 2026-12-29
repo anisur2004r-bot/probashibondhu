@@ -12,6 +12,7 @@ import {
   type AuthenticatedRequest,
 } from './server/middleware/auth.ts';
 import chatRoutes from './server/routes/chat.ts';
+import guestChatRoutes from './server/routes/guestChat.ts';
 import memberRoutes from './server/routes/members.ts';
 import profileRoutes from './server/routes/profile.ts';
 
@@ -144,6 +145,9 @@ async function startServer() {
     legacyHeaders: false,
     message: { error: 'Too many requests. Please slow down and try again.' },
   });
+
+  // Isolated anonymous Guest-to-Guest Random Chat routes (uses its own rate limiter)
+  app.use('/api/guest-chat', guestChatRoutes);
 
   app.use('/api', apiLimiter);
 

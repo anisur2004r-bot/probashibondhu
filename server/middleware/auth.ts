@@ -34,10 +34,49 @@ export async function requireAuth(
   try {
     // checkRevoked=true rejects revoked tokens immediately (e.g., suspended accounts)
     const decoded = await adminAuth.verifyIdToken(token, true);
+    if (decoded.firebase?.sign_in_provider === 'anonymous') {
+      res.status(403).json({
+        error: 'Anonymous guest sessions cannot access member resources.',
+      });
+      return;
+    }
     req.user = decoded;
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired authentication token.' });
+  }
+}
+
+export async function requireGuestAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (!isAdminConfigured || !adminAuth) {
+    res.status(503).json({
+      error: 'Firebase Admin SDK is not configured on this server yet.',
+    });
+    return;
+  }
+
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Guest session token required.' });
+    return;
+  }
+
+  try {
+    const decoded = await adminAuth.verifyIdToken(token, true);
+    if (decoded.firebase?.sign_in_provider !== 'anonymous') {
+      res.status(403).json({
+        error: 'Guest Chat is reserved for anonymous visitors. Signed-in members should use Member Chat.',
+      });
+      return;
+    }
+    req.user = decoded;
+    next();
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired guest session token.' });
   }
 }
 

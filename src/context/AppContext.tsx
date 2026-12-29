@@ -184,7 +184,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
-      if (!fbUser) {
+      if (!fbUser || fbUser.isAnonymous) {
         setUser(null);
         setAuthLoading(false);
         return;

@@ -138,7 +138,7 @@ export async function authenticatedApiFetch(
   init: RequestInit = {}
 ): Promise<Response> {
   const headers = new Headers(init.headers);
-  if (isFirebaseConfigured && auth?.currentUser) {
+  if (isFirebaseConfigured && auth?.currentUser && !auth.currentUser.isAnonymous) {
     const token = await getIdToken(auth.currentUser);
     headers.set('Authorization', `Bearer ${token}`);
   }

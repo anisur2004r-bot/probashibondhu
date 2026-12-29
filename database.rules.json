@@ -80,6 +80,21 @@
       ".write": false
     },
 
+    "guestMatchState": {
+      ".read": false,
+      ".write": false
+    },
+
+    "guestUserActiveRoom": {
+      ".read": false,
+      ".write": false
+    },
+
+    "guestChatRooms": {
+      ".read": false,
+      ".write": false
+    },
+
     "chatRooms": {
       "$roomId": {
         ".read": "auth != null && data.child('participants').child(auth.uid).val() === true",

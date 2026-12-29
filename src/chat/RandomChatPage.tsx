@@ -15,8 +15,10 @@ import { Avatar } from '../components/Avatar';
 import { VerificationBadge } from '../components/VerificationBadge';
 import { useApp } from '../context/AppContext';
 import { chatService, type ChatPartner, type LiveChatMessage } from '../services/chatService';
+import { guestChatService } from '../services/guestChatService';
 import { memberService } from '../services/memberService';
 import { getCountryFlag } from '../utils/formatters';
+import { GuestChatPanel } from './GuestChatPanel';
 
 type ChatPhase = 'idle' | 'searching' | 'timeout' | 'connected';
 
@@ -46,6 +48,7 @@ export const RandomChatPage: React.FC = () => {
   const [starting, setStarting] = useState(false);
 
   const [onlineCount, setOnlineCount] = useState<number | null>(null);
+  const [guestOnlineCount, setGuestOnlineCount] = useState<number | null>(null);
   const [roomId, setRoomId] = useState<string | null>(null);
   const [partner, setPartner] = useState<ChatPartner | null>(null);
   const [partnerAvatar, setPartnerAvatar] = useState<string | undefined>(undefined);
@@ -79,12 +82,17 @@ export const RandomChatPage: React.FC = () => {
       user.profileInitialized !== false
   );
 
-  // Fetch real live online/searching count (never hardcoded)
+  // Fetch real live online/searching count (member count when signed in, guest count when logged out)
   const refreshLiveStatus = useCallback(async () => {
     if (!isFirebaseMode) return;
-    const status = await chatService.getLiveStatus();
-    if (status) setOnlineCount(status.onlineCount);
-  }, [isFirebaseMode]);
+    if (user) {
+      const status = await chatService.getLiveStatus();
+      if (status) setOnlineCount(status.onlineCount);
+    } else {
+      const status = await guestChatService.getLiveStatus();
+      if (status) setGuestOnlineCount(status.onlineCount);
+    }
+  }, [isFirebaseMode, user]);
 
   useEffect(() => {
     if (!isFirebaseMode) return;
@@ -367,14 +375,22 @@ export const RandomChatPage: React.FC = () => {
               Random Chat
             </h1>
             <p className="text-sm text-[#4A5D6E]">
-              Click Start Chat to go online automatically and match with another verified member.
+              {!user && isFirebaseMode
+                ? 'Click Start Chat to chat anonymously with another guest visitor.'
+                : 'Click Start Chat to go online automatically and match with another verified member.'}
             </p>
           </div>
 
-          {isFirebaseMode && onlineCount !== null && (
+          {isFirebaseMode && user && onlineCount !== null && (
             <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[#0B2238] tabular-nums shrink-0">
               <Users className="h-4 w-4 text-[#2F7D95]" />
               {onlineCount} {onlineCount === 1 ? 'member' : 'members'} online now
+            </span>
+          )}
+          {isFirebaseMode && !user && guestOnlineCount !== null && (
+            <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[#0B2238] tabular-nums shrink-0">
+              <Users className="h-4 w-4 text-[#2F7D95]" />
+              {guestOnlineCount} {guestOnlineCount === 1 ? 'guest' : 'guests'} online now
             </span>
           )}
         </div>
@@ -407,32 +423,7 @@ export const RandomChatPage: React.FC = () => {
               </p>
             </div>
           ) : !user ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-10 text-center">
-              <div className="h-14 w-14 rounded-full bg-[#0B2238] text-[#B8E0EC] flex items-center justify-center mb-5">
-                <MessageCircle className="h-6 w-6" />
-              </div>
-              <h2 className="font-display text-2xl font-bold text-[#0B2238]">
-                Sign in to start Random Chat
-              </h2>
-              <p className="mt-2.5 text-sm text-[#4A5D6E] max-w-md leading-relaxed">
-                Only signed-in, email-verified ProbashiBondhu members can join live one-to-one
-                conversations.
-              </p>
-              <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
-                <Link
-                  to="/login"
-                  className="inline-flex items-center justify-center rounded-md bg-[#0B2238] px-6 py-2.5 font-nav text-[19px] tracking-[0.09em] text-[#E8E5D9] hover:bg-[#1D3954] transition-colors"
-                >
-                  Login
-                </Link>
-                <Link
-                  to="/register"
-                  className="inline-flex items-center justify-center rounded-md border-2 border-[#0B2238] px-6 py-2.5 font-nav text-[19px] tracking-[0.09em] text-[#0B2238] hover:bg-[#0B2238]/6 transition-colors"
-                >
-                  Join Now
-                </Link>
-              </div>
-            </div>
+            <GuestChatPanel onOnlineCountChange={setGuestOnlineCount} />
           ) : user.accountStatus === 'suspended' ? (
             <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-10 text-center">
               <h2 className="font-display text-2xl font-bold text-[#0B2238]">Account Suspended</h2>
