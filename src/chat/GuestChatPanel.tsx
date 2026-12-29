@@ -178,7 +178,7 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
         setMessages((prev) => (prev.length === 0 ? prev : []));
         setStrangerTyping(false);
         setExpiresAt(result.expiresAt);
-        setStatusMessage('Nobody is online right now. Please wait while we search for someone.');
+        setStatusMessage('Searching for another guest. Please wait...');
         setPhase('searching');
         return;
       }
@@ -468,7 +468,7 @@ export const GuestChatPanel: React.FC<GuestChatPanelProps> = ({ onOnlineCountCha
           </div>
         </div>
         <h2 className="font-display text-xl font-semibold text-[#0B2238] max-w-md">
-          {statusMessage || 'Nobody is online right now. Please wait while we search for someone.'}
+          {statusMessage || 'Searching for another guest. Please wait...'}
         </h2>
         <p className="mt-3 inline-flex items-center gap-1.5 font-mono text-xs text-[#4A5D6E] tabular-nums">
           <Clock className="h-3.5 w-3.5 text-[#2F7D95]" />

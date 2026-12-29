@@ -548,15 +548,51 @@ async function acquireGuestLock(db: Database): Promise<string | null> {
 
 async function releaseGuestLock(db: Database, token: string | null): Promise<void> {
   if (!token) return;
+  const lockRef = db.ref('guestMatchState/lock');
+  let onVal: ((snap: { val(): unknown }) => void) | null = null;
   try {
-    await db
-      .ref('guestMatchState/lock')
-      .transaction((current: GuestLockRecord | number | null) => {
-        if (current && typeof current === 'object' && current.token === token) return null;
-        return;
+    // Keep a live listener attached so repoGetLatestState() holds the real server value
+    // (avoiding the Firebase RTDB local abort when transaction() runs on an uncached null node),
+    // while still using an atomic CAS transaction so another owner's lock can never be cleared.
+    const currentSnap = await new Promise<{ val(): unknown } | null>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      }, 2000);
+      onVal = (snap) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(snap);
+        }
+      };
+      lockRef.on('value', onVal, () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        }
       });
+    });
+
+    const currentVal = currentSnap?.val() as GuestLockRecord | number | null | undefined;
+    if (!currentVal || typeof currentVal !== 'object' || currentVal.token !== token) {
+      return;
+    }
+
+    await lockRef.transaction((current: GuestLockRecord | number | null) => {
+      if (current && typeof current === 'object' && current.token === token) return null;
+      return;
+    });
   } catch {
     // Self-heals after GUEST_LOCK_STALE_MS
+  } finally {
+    if (onVal) {
+      lockRef.off('value', onVal);
+    }
   }
 }
 
@@ -1406,7 +1442,7 @@ export default async (req: Request): Promise<Response> => {
         if (method === 'POST' && routePath === '/guest-chat/start') {
           const body = (await readJsonBody(req)) ?? {};
           const isNext = body.reason === 'next';
-          const result = await tryMatchGuest(adminDb, guestUid, undefined, true, isNext ? 'skipped' : 'partner_left');
+          const result = await tryMatchGuest(adminDb, guestUid, undefined, true, isNext ? 'skipped' : undefined);
           return jsonRes(200, result, echo);
         }
 
@@ -1495,55 +1531,6 @@ export default async (req: Request): Promise<Response> => {
               status: 'timeout',
               message: 'No strangers are available right now. Please try again later.',
             }, echo);
-          }
-
-          const hasOtherLiveCandidate = Object.entries(allQueue).some(
-            ([cid, entry]) =>
-              cid !== guestUid &&
-              entry &&
-              typeof entry.lastHeartbeatAt === 'number' &&
-              typeof entry.expiresAt === 'number' &&
-              now - entry.lastHeartbeatAt <= GUEST_QUEUE_STALE_MS &&
-              now < entry.expiresAt
-          );
-
-          if (!hasOtherLiveCandidate) {
-            const tx = await adminDb
-              .ref(`guestMatchState/queue/${guestUid}`)
-              .transaction((current: GuestQueueEntry | null) => {
-                if (!current || typeof current.joinedAt !== 'number') return;
-                return { ...current, lastHeartbeatAt: now };
-              });
-            if (tx.committed) {
-              return jsonRes(200, {
-                status: 'searching',
-                joinedAt: queueEntry.joinedAt,
-                expiresAt: queueEntry.expiresAt,
-              }, echo);
-            }
-            const [recheckActiveSnap, recheckPointerSnap] = await Promise.all([
-              adminDb.ref(`guestMatchState/active/${guestUid}`).once('value'),
-              adminDb.ref(`guestUserActiveRoom/${guestUid}`).once('value'),
-            ]);
-            const recheckActive = recheckActiveSnap.val() as GuestActiveEntry | null;
-            const recheckPointer = recheckPointerSnap.val() as GuestRoomPointer | null;
-            if (recheckActive?.roomId && recheckPointer?.status === 'active') {
-              const snapshot = await readGuestRoomSnapshot(
-                adminDb,
-                recheckActive.roomId,
-                guestUid,
-                recheckActive.partnerId
-              );
-              return jsonRes(200, {
-                status: 'connected',
-                roomId: recheckActive.roomId,
-                partnerLabel: 'Stranger',
-                startedAt: recheckPointer.startedAt ?? recheckActive.joinedAt ?? now,
-                messages: snapshot.messages,
-                partnerTyping: snapshot.partnerTyping,
-              }, echo);
-            }
-            return jsonRes(200, { status: 'idle' }, echo);
           }
 
           const result = await tryMatchGuest(adminDb, guestUid, queueEntry.excludeId, false);
