@@ -1,5 +1,5 @@
 import { get, ref } from 'firebase/database';
-import { isFirebaseConfigured, rtdb } from '../lib/firebase';
+import { API_BASE_URL, isFirebaseConfigured, rtdb } from '../lib/firebase';
 import { Member, UserSettings } from '../types';
 import { isRecentlyJoined } from '../utils/formatters';
 import { authenticatedApiFetch } from './authService';
@@ -156,32 +156,87 @@ export const memberService = {
     return Array.from(new Set(members.map((m) => m.homeDistrict).filter(Boolean))).sort();
   },
 
-  // --- Firebase RTDB Read Methods (Spark Free) ---
+  // --- Public Directory & Firebase RTDB Read Methods (Spark Free) ---
 
   async listActiveMembers(): Promise<Member[]> {
-    if (!isFirebaseConfigured || !rtdb) return [];
-    const snap = await get(ref(rtdb, 'publicProfiles'));
-    if (!snap.exists()) return [];
-    const records = snap.val() as Record<string, RemotePublicProfile>;
-    return Object.entries(records)
-      .filter(([, profile]) => profile && profile.accountStatus === 'active' && profile.emailVerified === true)
-      .map(([uid, profile]) => mapPublicProfileToMember(uid, profile))
-      .sort((a, b) => (b.joinedAt ?? 0) - (a.joinedAt ?? 0));
+    if (!isFirebaseConfigured) return [];
+    let apiError: string | null = null;
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/members`, {
+        headers: { Accept: 'application/json' },
+      });
+      const contentType = res.headers.get('content-type') ?? '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json()) as { members?: Array<RemotePublicProfile & { id: string }> };
+        if (Array.isArray(data.members)) {
+          return data.members
+            .filter((p) => p && p.id && p.accountStatus === 'active' && p.emailVerified === true)
+            .map((p) => mapPublicProfileToMember(p.id, p))
+            .sort((a, b) => (b.joinedAt ?? 0) - (a.joinedAt ?? 0));
+        }
+      } else if (contentType.includes('application/json')) {
+        const errBody = (await res.json()) as { error?: string };
+        apiError = typeof errBody.error === 'string' ? errBody.error : null;
+      }
+    } catch {
+      // Fallback to direct RTDB read if API endpoint is temporarily unreachable
+    }
+
+    if (rtdb) {
+      try {
+        const snap = await get(ref(rtdb, 'publicProfiles'));
+        if (!snap.exists()) return [];
+        const records = snap.val() as Record<string, RemotePublicProfile>;
+        return Object.entries(records)
+          .filter(
+            ([, profile]) =>
+              profile && profile.accountStatus === 'active' && profile.emailVerified === true
+          )
+          .map(([uid, profile]) => mapPublicProfileToMember(uid, profile))
+          .sort((a, b) => (b.joinedAt ?? 0) - (a.joinedAt ?? 0));
+      } catch {
+        // Ignore fallback error and throw informative error below
+      }
+    }
+
+    throw new Error(
+      apiError || 'Unable to load the member directory right now. Please try again.'
+    );
   },
 
   async getMemberById(uid: string, viewerUid?: string): Promise<Member | null> {
-    if (!isFirebaseConfigured || !rtdb || !uid) return null;
-    const snap = await get(ref(rtdb, `publicProfiles/${uid}`));
-    if (!snap.exists()) return null;
-    const profile = snap.val() as RemotePublicProfile;
-    const isOwner = Boolean(viewerUid && viewerUid === uid);
-    if (profile.accountStatus !== 'active') return null;
-    if (!isOwner && profile.emailVerified !== true) return null;
-    return mapPublicProfileToMember(uid, profile);
+    if (!isFirebaseConfigured || !uid) return null;
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/members/${encodeURIComponent(uid)}`, {
+        headers: { Accept: 'application/json' },
+      });
+      const contentType = res.headers.get('content-type') ?? '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json()) as { member?: RemotePublicProfile & { id: string } };
+        if (data.member && data.member.id) {
+          return mapPublicProfileToMember(data.member.id, data.member);
+        }
+      }
+    } catch {
+      // Fall back to direct RTDB read (also supports owner preview when unverified)
+    }
+
+    if (!rtdb) return null;
+    try {
+      const snap = await get(ref(rtdb, `publicProfiles/${uid}`));
+      if (!snap.exists()) return null;
+      const profile = snap.val() as RemotePublicProfile;
+      const isOwner = Boolean(viewerUid && viewerUid === uid);
+      if (profile.accountStatus !== 'active') return null;
+      if (!isOwner && profile.emailVerified !== true) return null;
+      return mapPublicProfileToMember(uid, profile);
+    } catch {
+      return null;
+    }
   },
 
   async getAvatar(uid: string): Promise<string | null> {
-    if (!isFirebaseConfigured || !rtdb || !uid) return null;
+    if (!isFirebaseConfigured || !uid) return null;
     if (avatarCache.has(uid)) {
       return avatarCache.get(uid) ?? null;
     }
@@ -190,12 +245,30 @@ export const memberService = {
 
     const promise = (async () => {
       try {
-        const snap = await get(ref(rtdb!, `avatars/${uid}/dataUrl`));
-        const url = typeof snap.val() === 'string' ? (snap.val() as string) : null;
-        avatarCache.set(uid, url);
-        return url;
+        try {
+          const res = await fetch(
+            `${API_BASE_URL}/api/members/${encodeURIComponent(uid)}/avatar`,
+            { headers: { Accept: 'application/json' } }
+          );
+          const contentType = res.headers.get('content-type') ?? '';
+          if (res.ok && contentType.includes('application/json')) {
+            const data = (await res.json()) as { dataUrl?: string | null };
+            const url = typeof data.dataUrl === 'string' ? data.dataUrl : null;
+            avatarCache.set(uid, url);
+            return url;
+          }
+        } catch {
+          // Fall back to direct RTDB read below
+        }
+
+        if (rtdb) {
+          const snap = await get(ref(rtdb, `avatars/${uid}/dataUrl`));
+          const url = typeof snap.val() === 'string' ? (snap.val() as string) : null;
+          avatarCache.set(uid, url);
+          return url;
+        }
+        return null;
       } catch {
-        avatarCache.set(uid, null);
         return null;
       } finally {
         pendingAvatarRequests.delete(uid);

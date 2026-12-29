@@ -18,7 +18,18 @@ export const MembersPage: React.FC<MembersPageProps> = ({
   basePath = '/members',
   embedded = false,
 }) => {
-  const { user, members, membersLoading, membersError, refreshMembers, isFirebaseMode } = useApp();
+  const {
+    user,
+    members,
+    membersLoading,
+    membersError,
+    platformStats,
+    refreshMembers,
+    isFirebaseMode,
+  } = useApp();
+  const totalRegistered = isFirebaseMode
+    ? Math.max(platformStats?.totalMembers ?? 0, members.length)
+    : members.length;
   const [searchParams, setSearchParams] = useSearchParams();
   const [avatarMap, setAvatarMap] = useState<Record<string, string | null>>({});
 
@@ -45,13 +56,10 @@ export const MembersPage: React.FC<MembersPageProps> = ({
     () =>
       members.filter((m) => {
         if (m.accountStatus !== 'active') return false;
-        if (isFirebaseMode) {
-          if (m.emailVerified !== true) return false;
-          if (user && m.id === user.id) return false;
-        }
+        if (isFirebaseMode && m.emailVerified !== true) return false;
         return true;
       }),
-    [members, isFirebaseMode, user]
+    [members, isFirebaseMode]
   );
 
   const countryOptions = useMemo(
@@ -133,11 +141,15 @@ export const MembersPage: React.FC<MembersPageProps> = ({
               details are never displayed publicly.
             </p>
           </div>
-          <p className="font-mono text-xs text-[#4A5D6E] tabular-nums shrink-0">
-            Showing <span className="font-medium text-[#0B2238]">{displayed.length}</span> of{' '}
-            <span className="font-medium text-[#0B2238]">{filtered.length}</span>{' '}
-            {isFirebaseMode ? 'members' : 'demo members'}
-          </p>
+          <div className="shrink-0 text-left sm:text-right">
+            <p className="font-mono text-xs text-[#0B2238] font-semibold tabular-nums">
+              {totalRegistered.toLocaleString()} registered{' '}
+              {totalRegistered === 1 ? 'member' : 'members'}
+            </p>
+            <p className="font-mono text-[11px] text-[#4A5D6E] tabular-nums">
+              Showing {displayed.length} of {filtered.length}
+            </p>
+          </div>
         </div>
 
         {/* Search & Filters Bar */}
@@ -310,12 +322,12 @@ export const MembersPage: React.FC<MembersPageProps> = ({
           <div className="rounded-xl bg-[#F2EFE5] border border-[#0B2238]/15 p-12 text-center">
             <p className="font-display text-lg font-semibold text-[#0B2238]">
               {isFirebaseMode && activeMembers.length === 0
-                ? 'No other verified members yet'
+                ? 'No verified members yet'
                 : 'No matching members'}
             </p>
             <p className="mt-1.5 text-sm text-[#4A5D6E] max-w-sm mx-auto">
               {isFirebaseMode && activeMembers.length === 0
-                ? 'Once another member registers and verifies their email address, their profile will appear here.'
+                ? 'Once members register, verify their email address, and save their profile, they will appear here.'
                 : 'Try adjusting your search query or clearing one of the country, city, or district filters.'}
             </p>
             {hasFilters && (
@@ -357,6 +369,11 @@ export const MembersPage: React.FC<MembersPageProps> = ({
                       {member.fullName}
                     </h2>
                     {member.verificationStatus === 'verified' && <VerificationBadge />}
+                    {user && member.id === user.id && (
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-[#2F7D95] shrink-0">
+                        You
+                      </span>
+                    )}
                   </div>
 
                   <p className="mt-1 text-sm text-[#4A5D6E] truncate">
@@ -399,6 +416,11 @@ export const MembersPage: React.FC<MembersPageProps> = ({
                         {member.fullName}
                       </h2>
                       {member.verificationStatus === 'verified' && <VerificationBadge />}
+                      {user && member.id === user.id && (
+                        <span className="font-mono text-[10px] uppercase tracking-wider text-[#2F7D95] shrink-0">
+                          You
+                        </span>
+                      )}
                     </div>
                     <p className="text-sm text-[#4A5D6E] truncate mt-0.5">
                       <span aria-hidden="true" className="mr-1.5">

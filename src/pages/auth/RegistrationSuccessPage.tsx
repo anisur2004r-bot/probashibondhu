@@ -29,7 +29,7 @@ export const RegistrationSuccessPage: React.FC = () => {
             <ArrowRight className="h-4 w-4" />
           </Link>
           <Link
-            to="/dashboard/members"
+            to="/members"
             className="w-full inline-flex items-center justify-center rounded-md border border-[#0B2238]/25 px-5 py-2.5 font-nav text-[18px] tracking-[0.09em] text-[#0B2238] hover:bg-[#0B2238]/6 transition-colors"
           >
             Discover Members

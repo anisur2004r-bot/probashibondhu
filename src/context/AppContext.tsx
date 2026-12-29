@@ -159,8 +159,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const list = await memberService.listActiveMembers();
       setMembers(list);
-    } catch {
-      setMembersError('Unable to load the member directory right now. Please try again.');
+    } catch (err) {
+      setMembersError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load the member directory right now. Please try again.'
+      );
     } finally {
       setMembersLoading(false);
     }
@@ -182,8 +186,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setUser(null);
-        setMembers([]);
-        memberService.clearAvatarCache();
         setAuthLoading(false);
         return;
       }
@@ -201,21 +203,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => unsubscribe();
   }, [hydrateUserProfile]);
 
-  // Load live RTDB directory & stats whenever a verified active Firebase member signs in
+  // Load live public member directory & stats for both logged-out and logged-in visitors
   useEffect(() => {
     if (!isFirebaseConfigured) return;
     refreshGlobalStats();
-
-    if (
-      user &&
-      user.emailVerified &&
-      user.accountStatus === 'active' &&
-      user.profileInitialized
-    ) {
-      refreshMembers();
-    } else if (!user) {
-      setMembers([]);
-    }
+    refreshMembers();
   }, [
     user?.id,
     user?.emailVerified,
@@ -410,8 +402,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await authService.logout();
     setUser(null);
     if (isFirebaseConfigured) {
-      setMembers([]);
-      memberService.clearAvatarCache();
+      refreshMembers();
     }
     addToast({
       type: 'info',
@@ -420,7 +411,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? 'Your Firebase session has ended.'
         : 'Your local preview session has ended.',
     });
-  }, [addToast]);
+  }, [addToast, refreshMembers]);
 
   const markEmailVerified = useCallback(() => {
     setUser((prev) => (prev ? { ...prev, emailVerified: true } : null));
@@ -442,7 +433,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch {
         // Profile sync will retry automatically on next /api/profile/me load
       }
-      setUser((prev) => (prev ? { ...prev, emailVerified: true } : null));
+      if (auth?.currentUser) {
+        try {
+          const base = await buildCurrentUserFromFirebase(auth.currentUser);
+          const hydrated = await hydrateUserProfile({ ...base, emailVerified: true });
+          setUser(hydrated);
+        } catch {
+          setUser((prev) => (prev ? { ...prev, emailVerified: true } : null));
+        }
+      } else {
+        setUser((prev) => (prev ? { ...prev, emailVerified: true } : null));
+      }
+      await refreshMembers();
       addToast({
         type: 'success',
         title: 'Email verified',
@@ -456,7 +458,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     }
     return verified;
-  }, [addToast]);
+  }, [addToast, hydrateUserProfile, refreshMembers]);
 
   const resendVerificationEmail = useCallback(async () => {
     await authService.resendVerificationEmail();
@@ -489,6 +491,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             city: nextCity,
             homeDistrict: nextDistrict,
             aboutMe: nextAboutMe,
+            avatarDataUrl: updates.avatarUrl,
           });
           setUser((prev) =>
             prev
@@ -623,12 +626,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (dataUrl: string) => {
       if (!user) return;
       if (isFirebaseConfigured) {
-        await memberService.uploadAvatar(dataUrl);
-        memberService.setCachedAvatar(user.id, dataUrl);
-        setUser((prev) => (prev ? { ...prev, avatarUrl: dataUrl, hasAvatar: true } : null));
-        setMembers((prev) =>
-          prev.map((m) => (m.id === user.id ? { ...m, avatarUrl: dataUrl, hasAvatar: true } : m))
-        );
+        if (!user.profileInitialized) {
+          const initialized = await memberService.initProfile({
+            fullName: user.fullName.trim() || 'Member',
+            country: user.country || 'United Kingdom',
+            countryCode: user.countryCode || 'GB',
+            city: user.city || 'London',
+            homeDistrict: user.homeDistrict || 'Dhaka',
+            aboutMe: user.aboutMe?.trim() || '',
+            avatarDataUrl: dataUrl,
+          });
+          memberService.setCachedAvatar(initialized.uid, dataUrl);
+          setUser((prev) =>
+            prev
+              ? mergeRemoteProfileIntoUser(prev, {
+                  exists: true,
+                  uid: initialized.uid,
+                  email: prev.email,
+                  emailVerified: prev.emailVerified,
+                  publicProfile: initialized.publicProfile,
+                  privateProfile: initialized.privateProfile,
+                  avatarDataUrl: initialized.avatarDataUrl ?? dataUrl,
+                })
+              : null
+          );
+          await refreshGlobalStats();
+          await refreshMembers();
+        } else {
+          await memberService.uploadAvatar(dataUrl);
+          memberService.setCachedAvatar(user.id, dataUrl);
+          setUser((prev) => (prev ? { ...prev, avatarUrl: dataUrl, hasAvatar: true } : null));
+          setMembers((prev) =>
+            prev.map((m) => (m.id === user.id ? { ...m, avatarUrl: dataUrl, hasAvatar: true } : m))
+          );
+        }
         addToast({
           type: 'success',
           title: 'Profile picture updated',
@@ -639,7 +670,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setUser((prev) => (prev ? { ...prev, avatarUrl: dataUrl, hasAvatar: true } : null));
       addToast({ type: 'success', title: 'Profile picture updated (Preview)' });
     },
-    [addToast, user]
+    [addToast, refreshGlobalStats, refreshMembers, user]
   );
 
   const removeAvatar = useCallback(async () => {

@@ -30,11 +30,11 @@ export const LoginPage: React.FC = () => {
     setError('');
     setLoading(true);
     try {
-      const authenticated = await login(email, password);
-      if (fromPath) {
+      await login(email, password);
+      if (fromPath && !fromPath.startsWith('/dashboard')) {
         navigate(fromPath, { replace: true });
       } else {
-        navigate(authenticated.role === 'admin' ? '/admin' : '/dashboard', { replace: true });
+        navigate('/', { replace: true });
       }
     } catch (err) {
       setError(
@@ -52,7 +52,7 @@ export const LoginPage: React.FC = () => {
     setLoading(true);
     try {
       await login('arif.demo@probashibondhu.org', 'demo1234');
-      navigate('/dashboard');
+      navigate('/', { replace: true });
     } finally {
       setLoading(false);
     }

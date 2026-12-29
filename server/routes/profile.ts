@@ -410,10 +410,9 @@ router.put('/me', profileWriteLimiter, requireAuth, async (req: AuthenticatedReq
       country,
       countryCode,
       city,
+      homeDistrict,
       aboutMe,
       emailVerified,
-      // Respect privacy toggle at the database layer
-      homeDistrict: settings.showHomeDistrict ? homeDistrict : null,
     };
 
     const updates: Record<string, unknown> = {
@@ -429,13 +428,11 @@ router.put('/me', profileWriteLimiter, requireAuth, async (req: AuthenticatedReq
     }
     updates[`indexes/byCountry/${countryCode}/${uid}`] = true;
 
-    // Update district index respecting showHomeDistrict
-    if (oldPublicDistrict && (!settings.showHomeDistrict || oldPublicDistrict !== homeDistrict)) {
+    // Update district index
+    if (oldPublicDistrict && oldPublicDistrict !== homeDistrict) {
       updates[`indexes/byDistrict/${sanitizeKey(oldPublicDistrict)}/${uid}`] = null;
     }
-    if (settings.showHomeDistrict) {
-      updates[`indexes/byDistrict/${sanitizeKey(homeDistrict)}/${uid}`] = true;
-    }
+    updates[`indexes/byDistrict/${sanitizeKey(homeDistrict)}/${uid}`] = true;
 
     await adminDb.ref().update(updates);
     if (oldCountryCode !== countryCode) {
@@ -450,9 +447,9 @@ router.put('/me', profileWriteLimiter, requireAuth, async (req: AuthenticatedReq
         country,
         countryCode,
         city,
+        homeDistrict,
         aboutMe,
         emailVerified,
-        ...(settings.showHomeDistrict ? { homeDistrict } : { homeDistrict: undefined }),
       },
       privateProfile: {
         ...existingPriv,

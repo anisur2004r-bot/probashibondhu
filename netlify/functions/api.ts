@@ -1,0 +1,1302 @@
+import { cert, getApps, initializeApp, type ServiceAccount } from 'firebase-admin/app';
+import { getAuth, type Auth, type DecodedIdToken } from 'firebase-admin/auth';
+import { getDatabase, type Database } from 'firebase-admin/database';
+
+const MAX_AVATAR_BYTES = 30 * 1024;
+const CHAT_QUEUE_TIMEOUT_MS = 3 * 60 * 1000;
+const CHAT_QUEUE_STALE_MS = 45 * 1000;
+const CHAT_ACTIVE_STALE_MS = 55 * 1000;
+const CHAT_LOCK_STALE_MS = 5 * 1000;
+const ALLOWED_REGIONS = new Set([
+  'Global (All Countries)',
+  'Europe',
+  'North America',
+  'Middle East',
+  'Asia-Pacific',
+]);
+
+const DEFAULT_SETTINGS = {
+  showOnlineStatus: true,
+  allowRandomChat: true,
+  showHomeDistrict: true,
+  emailDigest: true,
+  chatSoundEnabled: false,
+  preferredRegion: 'Global (All Countries)',
+};
+
+const DEFAULT_AVATAR_TONE = 'from-[#0B2238] to-[#2F7D95]';
+
+interface PublicProfileRecord {
+  fullName: string;
+  country: string;
+  countryCode: string;
+  city: string;
+  homeDistrict?: string;
+  aboutMe: string;
+  avatarTone: string;
+  hasAvatar: boolean;
+  joinedAt: number;
+  verificationStatus: 'verified' | 'pending' | 'unverified';
+  accountStatus: 'active' | 'suspended';
+  emailVerified: boolean;
+}
+
+interface UserSettingsRecord {
+  showOnlineStatus: boolean;
+  allowRandomChat: boolean;
+  showHomeDistrict: boolean;
+  emailDigest: boolean;
+  chatSoundEnabled: boolean;
+  preferredRegion: string;
+}
+
+interface PrivateProfileRecord {
+  email: string;
+  homeDistrict?: string;
+  locationCheckStatus: 'verified_abroad' | 'inside_bangladesh' | 'denied' | 'pending';
+  createdAt: number;
+  updatedAt: number;
+  settings: UserSettingsRecord;
+}
+
+let cachedAuth: Auth | null = null;
+let cachedDb: Database | null = null;
+let initAttempted = false;
+
+function getAdmin(): { auth: Auth | null; db: Database | null; configured: boolean } {
+  if (initAttempted && cachedAuth && cachedDb) {
+    return { auth: cachedAuth, db: cachedDb, configured: true };
+  }
+  initAttempted = true;
+
+  let serviceAccount: ServiceAccount | null = null;
+  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, string>;
+      if (parsed.project_id && parsed.client_email && parsed.private_key) {
+        serviceAccount = {
+          projectId: parsed.project_id,
+          clientEmail: parsed.client_email,
+          privateKey: parsed.private_key.replace(/\\n/g, '\n'),
+        };
+      }
+    } catch {
+      console.error('Invalid FIREBASE_SERVICE_ACCOUNT_JSON format in Netlify environment.');
+      return { auth: null, db: null, configured: false };
+    }
+  } else {
+    const projectId = process.env.FIREBASE_PROJECT_ID?.trim();
+    const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+    const privateKey = process.env.FIREBASE_PRIVATE_KEY?.trim();
+    if (projectId && clientEmail && privateKey) {
+      serviceAccount = {
+        projectId,
+        clientEmail,
+        privateKey: privateKey.replace(/\\n/g, '\n'),
+      };
+    }
+  }
+
+  const databaseURL =
+    process.env.FIREBASE_DATABASE_URL?.trim() ||
+    process.env.VITE_FIREBASE_DATABASE_URL?.trim() ||
+    '';
+
+  if (!serviceAccount || !databaseURL) {
+    return { auth: null, db: null, configured: false };
+  }
+
+  const app =
+    getApps().length > 0
+      ? getApps()[0]
+      : initializeApp({
+          credential: cert(serviceAccount),
+          databaseURL,
+        });
+
+  cachedAuth = getAuth(app);
+  cachedDb = getDatabase(app);
+  return { auth: cachedAuth, db: cachedDb, configured: true };
+}
+
+function normalizeOrigin(value: string | undefined): string | null {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed || trimmed === '*') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function resolveAllowedOrigin(req: Request): { allowed: boolean; echo: string | null } {
+  const origin = (req.headers.get('origin') ?? '').trim();
+  if (!origin) return { allowed: true, echo: null };
+
+  const normalized = normalizeOrigin(origin);
+  if (!normalized) return { allowed: false, echo: null };
+
+  const allowlist = new Set<string>(
+    [
+      ...(process.env.CORS_ORIGIN ?? '').split(','),
+      process.env.APP_URL ?? '',
+      process.env.URL ?? '',
+      process.env.DEPLOY_PRIME_URL ?? '',
+    ]
+      .map((entry) => normalizeOrigin(entry))
+      .filter((entry): entry is string => Boolean(entry))
+  );
+
+  if (allowlist.has(normalized)) return { allowed: true, echo: origin };
+
+  const parsedOrigin = new URL(normalized);
+  const forwardedHost = (req.headers.get('x-forwarded-host') ?? '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const hostHeader = (req.headers.get('host') ?? '').trim().toLowerCase();
+  const reqHost = new URL(req.url).host.toLowerCase();
+  const candidateHosts = [forwardedHost, hostHeader, reqHost].filter(Boolean);
+
+  if (candidateHosts.includes(parsedOrigin.host.toLowerCase())) {
+    return { allowed: true, echo: origin };
+  }
+
+  return { allowed: false, echo: null };
+}
+
+function corsHeaders(echoOrigin: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+  };
+  if (echoOrigin) {
+    headers['Access-Control-Allow-Origin'] = echoOrigin;
+    headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+    headers['Access-Control-Max-Age'] = '600';
+    headers['Vary'] = 'Origin';
+  }
+  return headers;
+}
+
+function jsonRes(
+  status: number,
+  body: unknown,
+  echoOrigin: string | null,
+  extraHeaders: Record<string, string> = {}
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...corsHeaders(echoOrigin),
+      ...extraHeaders,
+    },
+  });
+}
+
+function sanitizeKey(raw: string): string {
+  return raw.trim().replace(/[.#$[\]/]/g, '_');
+}
+
+function sanitizeText(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function sanitizeCountryCode(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const code = value.trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(code) ? code : '';
+}
+
+function sanitizePublicMember(uid: string, raw: Partial<PublicProfileRecord>) {
+  return {
+    id: uid,
+    fullName: typeof raw.fullName === 'string' && raw.fullName.trim() ? raw.fullName.trim() : 'Member',
+    country: typeof raw.country === 'string' ? raw.country : '',
+    countryCode: typeof raw.countryCode === 'string' ? raw.countryCode : '',
+    city: typeof raw.city === 'string' ? raw.city : '',
+    homeDistrict: typeof raw.homeDistrict === 'string' ? raw.homeDistrict : '',
+    aboutMe: typeof raw.aboutMe === 'string' ? raw.aboutMe : '',
+    avatarTone:
+      typeof raw.avatarTone === 'string' && raw.avatarTone.trim()
+        ? raw.avatarTone
+        : DEFAULT_AVATAR_TONE,
+    hasAvatar: Boolean(raw.hasAvatar),
+    joinedAt: typeof raw.joinedAt === 'number' ? raw.joinedAt : Date.now(),
+    verificationStatus: raw.verificationStatus ?? 'pending',
+    accountStatus: 'active' as const,
+    emailVerified: true,
+  };
+}
+
+function validateAvatarDataUrl(
+  raw: unknown
+): { ok: true; dataUrl: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Profile picture must be a valid image data URL.' };
+  }
+  const trimmed = raw.trim();
+  const match = /^data:(image\/(?:jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(trimmed);
+  if (!match) {
+    return {
+      ok: false,
+      error: 'Only compressed JPEG or WebP profile pictures are allowed.',
+    };
+  }
+  const base64Payload = match[2];
+  let byteLength = 0;
+  try {
+    byteLength = Buffer.from(base64Payload, 'base64').length;
+  } catch {
+    return { ok: false, error: 'Invalid base64 image encoding.' };
+  }
+  if (byteLength === 0 || byteLength > MAX_AVATAR_BYTES) {
+    return {
+      ok: false,
+      error: 'Profile picture exceeds the 30 KB compressed thumbnail limit.',
+    };
+  }
+  return { ok: true, dataUrl: trimmed };
+}
+
+function normalizeSettings(input: unknown, fallback: UserSettingsRecord): UserSettingsRecord {
+  const obj = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {};
+  const preferredRegion =
+    typeof obj.preferredRegion === 'string' && ALLOWED_REGIONS.has(obj.preferredRegion)
+      ? obj.preferredRegion
+      : fallback.preferredRegion;
+
+  return {
+    showOnlineStatus:
+      typeof obj.showOnlineStatus === 'boolean' ? obj.showOnlineStatus : fallback.showOnlineStatus,
+    allowRandomChat:
+      typeof obj.allowRandomChat === 'boolean' ? obj.allowRandomChat : fallback.allowRandomChat,
+    showHomeDistrict:
+      typeof obj.showHomeDistrict === 'boolean' ? obj.showHomeDistrict : fallback.showHomeDistrict,
+    emailDigest: typeof obj.emailDigest === 'boolean' ? obj.emailDigest : fallback.emailDigest,
+    chatSoundEnabled:
+      typeof obj.chatSoundEnabled === 'boolean' ? obj.chatSoundEnabled : fallback.chatSoundEnabled,
+    preferredRegion,
+  };
+}
+
+async function recomputeCountryAndGlobalStats(db: Database, countryCodes: string[]): Promise<void> {
+  const uniqueCodes = Array.from(new Set(countryCodes.filter((c) => /^[A-Z]{2}$/.test(c))));
+  for (const code of uniqueCodes) {
+    const snap = await db.ref(`indexes/byCountry/${code}`).once('value');
+    const val = snap.val() as Record<string, boolean> | null;
+    const count = val ? Object.keys(val).length : 0;
+    await db.ref(`stats/byCountry/${code}`).set(count > 0 ? count : null);
+  }
+  const allCountriesSnap = await db.ref('stats/byCountry').once('value');
+  const allCountriesVal = (allCountriesSnap.val() as Record<string, number> | null) ?? {};
+  let totalMembers = 0;
+  let totalCountries = 0;
+  for (const count of Object.values(allCountriesVal)) {
+    if (typeof count === 'number' && count > 0) {
+      totalMembers += count;
+      totalCountries += 1;
+    }
+  }
+  await db.ref('stats/global').set({ totalMembers, totalCountries, updatedAt: Date.now() });
+}
+
+async function readJsonBody(req: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const text = await req.text();
+    if (!text) return {};
+    if (text.length > 102400) return null;
+    const parsed = JSON.parse(text);
+    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return null;
+  }
+}
+
+async function verifyBearer(
+  req: Request,
+  adminAuth: Auth | null
+): Promise<{ user: DecodedIdToken | null; status?: number; error?: string }> {
+  if (!adminAuth) {
+    return { user: null, status: 503, error: 'Firebase Admin SDK is not configured on Netlify yet.' };
+  }
+  const header = req.headers.get('authorization') ?? '';
+  if (!header.startsWith('Bearer ')) {
+    return { user: null, status: 401, error: 'Authentication required.' };
+  }
+  const token = header.slice('Bearer '.length).trim();
+  if (!token) {
+    return { user: null, status: 401, error: 'Authentication required.' };
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(token, true);
+    return { user: decoded };
+  } catch {
+    return { user: null, status: 401, error: 'Invalid or expired authentication token.' };
+  }
+}
+
+interface ChatQueueEntry {
+  uid: string;
+  joinedAt: number;
+  lastHeartbeatAt: number;
+  expiresAt: number;
+  excludeId?: string;
+}
+
+interface ChatActiveEntry {
+  roomId: string;
+  partnerId: string;
+  joinedAt: number;
+  lastHeartbeatAt: number;
+}
+
+interface SanitizedChatPartner {
+  id: string;
+  fullName: string;
+  country: string;
+  countryCode: string;
+  city: string;
+  homeDistrict: string;
+  avatarTone: string;
+  hasAvatar: boolean;
+  verificationStatus: 'verified' | 'pending' | 'unverified';
+}
+
+function sanitizeChatPartner(uid: string, raw: Partial<PublicProfileRecord>): SanitizedChatPartner {
+  return {
+    id: uid,
+    fullName:
+      typeof raw.fullName === 'string' && raw.fullName.trim() ? raw.fullName.trim() : 'Member',
+    country: typeof raw.country === 'string' ? raw.country : '',
+    countryCode: typeof raw.countryCode === 'string' ? raw.countryCode : '',
+    city: typeof raw.city === 'string' ? raw.city : '',
+    homeDistrict: typeof raw.homeDistrict === 'string' ? raw.homeDistrict : '',
+    avatarTone:
+      typeof raw.avatarTone === 'string' && raw.avatarTone.trim()
+        ? raw.avatarTone
+        : DEFAULT_AVATAR_TONE,
+    hasAvatar: Boolean(raw.hasAvatar),
+    verificationStatus: raw.verificationStatus ?? 'pending',
+  };
+}
+
+function isEligibleChatProfile(profile: Partial<PublicProfileRecord> | null | undefined): boolean {
+  return Boolean(profile && profile.accountStatus === 'active' && profile.emailVerified === true);
+}
+
+async function acquireChatLock(db: Database): Promise<number | null> {
+  const lockRef = db.ref('matchState/lock');
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const token = Date.now() + Math.floor(Math.random() * 997);
+    const now = Date.now();
+    const res = await lockRef.transaction((current: number | null) => {
+      if (current && now - current < CHAT_LOCK_STALE_MS) return;
+      return token;
+    });
+    if (res.committed && res.snapshot.val() === token) return token;
+    await new Promise((r) => setTimeout(r, 120 + attempt * 60));
+  }
+  return null;
+}
+
+async function releaseChatLock(db: Database, token: number | null): Promise<void> {
+  if (token === null) return;
+  try {
+    await db.ref('matchState/lock').transaction((current: number | null) => {
+      if (current === token) return null;
+      return;
+    });
+  } catch {
+    // Self-heals after CHAT_LOCK_STALE_MS
+  }
+}
+
+async function closeActiveChatRoom(
+  db: Database,
+  uid: string,
+  endReason: 'partner_left' | 'partner_disconnected' | 'skipped'
+): Promise<void> {
+  const activeSnap = await db.ref(`matchState/active/${uid}`).once('value');
+  const active = activeSnap.val() as ChatActiveEntry | null;
+  if (!active?.roomId) {
+    await db.ref(`userActiveRoom/${uid}`).set(null);
+    return;
+  }
+  const now = Date.now();
+  const updates: Record<string, unknown> = {
+    [`matchState/active/${uid}`]: null,
+    [`userActiveRoom/${uid}`]: null,
+    [`chatRooms/${active.roomId}/status`]: 'ended',
+    [`chatRooms/${active.roomId}/endReason`]: endReason,
+    [`chatRooms/${active.roomId}/endedAt`]: now,
+    [`chatRooms/${active.roomId}/endedBy`]: uid,
+    [`chatRooms/${active.roomId}/typing/${uid}`]: false,
+  };
+  if (active.partnerId) {
+    updates[`matchState/active/${active.partnerId}`] = null;
+    updates[`userActiveRoom/${active.partnerId}/status`] = 'ended';
+    updates[`userActiveRoom/${active.partnerId}/endReason`] = endReason;
+    updates[`userActiveRoom/${active.partnerId}/updatedAt`] = now;
+  }
+  await db.ref().update(updates);
+}
+
+async function pruneChatState(db: Database, now: number): Promise<Record<string, ChatQueueEntry>> {
+  const [queueSnap, activeSnap] = await Promise.all([
+    db.ref('matchState/queue').once('value'),
+    db.ref('matchState/active').once('value'),
+  ]);
+  const queue = (queueSnap.val() as Record<string, ChatQueueEntry> | null) ?? {};
+  const active = (activeSnap.val() as Record<string, ChatActiveEntry> | null) ?? {};
+  const updates: Record<string, unknown> = {};
+  const liveQueue: Record<string, ChatQueueEntry> = {};
+
+  for (const [entryUid, entry] of Object.entries(queue)) {
+    if (
+      !entry ||
+      typeof entry.lastHeartbeatAt !== 'number' ||
+      typeof entry.expiresAt !== 'number' ||
+      now - entry.lastHeartbeatAt > CHAT_QUEUE_STALE_MS ||
+      now >= entry.expiresAt
+    ) {
+      updates[`matchState/queue/${entryUid}`] = null;
+    } else {
+      liveQueue[entryUid] = entry;
+    }
+  }
+  for (const [activeUid, entry] of Object.entries(active)) {
+    if (!entry || typeof entry.lastHeartbeatAt !== 'number') {
+      updates[`matchState/active/${activeUid}`] = null;
+      continue;
+    }
+    if (now - entry.lastHeartbeatAt > CHAT_ACTIVE_STALE_MS) {
+      updates[`matchState/active/${activeUid}`] = null;
+      updates[`userActiveRoom/${activeUid}`] = null;
+      if (entry.roomId) {
+        updates[`chatRooms/${entry.roomId}/status`] = 'ended';
+        updates[`chatRooms/${entry.roomId}/endReason`] = 'partner_disconnected';
+        updates[`chatRooms/${entry.roomId}/endedAt`] = now;
+      }
+      if (entry.partnerId && active[entry.partnerId]) {
+        updates[`matchState/active/${entry.partnerId}`] = null;
+        updates[`userActiveRoom/${entry.partnerId}/status`] = 'ended';
+        updates[`userActiveRoom/${entry.partnerId}/endReason`] = 'partner_disconnected';
+        updates[`userActiveRoom/${entry.partnerId}/updatedAt`] = now;
+      }
+    }
+  }
+  if (Object.keys(updates).length > 0) await db.ref().update(updates);
+  return liveQueue;
+}
+
+async function tryMatchChatUser(
+  db: Database,
+  uid: string,
+  myProfile: Partial<PublicProfileRecord>,
+  excludeId?: string,
+  forceJoinQueue = true
+) {
+  const now = Date.now();
+  const lockToken = await acquireChatLock(db);
+  try {
+    const myActiveSnap = await db.ref(`userActiveRoom/${uid}`).once('value');
+    const myActive = myActiveSnap.val() as {
+      roomId?: string;
+      status?: string;
+      partner?: SanitizedChatPartner;
+      startedAt?: number;
+    } | null;
+    if (myActive?.status === 'active' && myActive.roomId && myActive.partner) {
+      await db.ref(`matchState/active/${uid}/lastHeartbeatAt`).set(now);
+      return {
+        status: 'connected' as const,
+        roomId: myActive.roomId,
+        partner: myActive.partner,
+        startedAt: myActive.startedAt ?? now,
+      };
+    }
+
+    const liveQueue = await pruneChatState(db, now);
+    const existingMyEntry = liveQueue[uid];
+    const candidateIds = Object.keys(liveQueue)
+      .filter((cid) => cid !== uid)
+      .sort((a, b) => (liveQueue[a]?.joinedAt ?? 0) - (liveQueue[b]?.joinedAt ?? 0));
+    const ordered = excludeId
+      ? [
+          ...candidateIds.filter((cid) => cid !== excludeId),
+          ...candidateIds.filter((cid) => cid === excludeId),
+        ]
+      : candidateIds;
+
+    let matchedUid: string | null = null;
+    let matchedProfile: Partial<PublicProfileRecord> | null = null;
+    for (const candidateUid of ordered) {
+      const candEntry = liveQueue[candidateUid];
+      if (!candEntry) continue;
+      if (excludeId && candidateUid === excludeId && ordered.length === 1 && now - candEntry.joinedAt < 6000) {
+        continue;
+      }
+      const [candPubSnap, candActiveSnap] = await Promise.all([
+        db.ref(`publicProfiles/${candidateUid}`).once('value'),
+        db.ref(`matchState/active/${candidateUid}`).once('value'),
+      ]);
+      const candProfile = candPubSnap.val() as Partial<PublicProfileRecord> | null;
+      if (!isEligibleChatProfile(candProfile) || candActiveSnap.exists()) {
+        await db.ref(`matchState/queue/${candidateUid}`).set(null);
+        continue;
+      }
+      matchedUid = candidateUid;
+      matchedProfile = candProfile;
+      break;
+    }
+
+    if (matchedUid && matchedProfile) {
+      const roomId = db.ref('chatRooms').push().key!;
+      const partnerForMe = sanitizeChatPartner(matchedUid, matchedProfile);
+      const partnerForThem = sanitizeChatPartner(uid, myProfile);
+      await db.ref().update({
+        [`matchState/queue/${uid}`]: null,
+        [`matchState/queue/${matchedUid}`]: null,
+        [`matchState/active/${uid}`]: { roomId, partnerId: matchedUid, joinedAt: now, lastHeartbeatAt: now },
+        [`matchState/active/${matchedUid}`]: { roomId, partnerId: uid, joinedAt: now, lastHeartbeatAt: now },
+        [`chatRooms/${roomId}`]: {
+          roomId,
+          participants: { [uid]: true, [matchedUid]: true },
+          status: 'active',
+          createdAt: now,
+        },
+        [`userActiveRoom/${uid}`]: {
+          roomId,
+          partnerId: matchedUid,
+          status: 'active',
+          partner: partnerForMe,
+          startedAt: now,
+          updatedAt: now,
+        },
+        [`userActiveRoom/${matchedUid}`]: {
+          roomId,
+          partnerId: uid,
+          status: 'active',
+          partner: partnerForThem,
+          startedAt: now,
+          updatedAt: now,
+        },
+      });
+      return { status: 'connected' as const, roomId, partner: partnerForMe, startedAt: now };
+    }
+
+    if (!forceJoinQueue) {
+      if (!existingMyEntry) {
+        return {
+          status: 'timeout' as const,
+          message: 'No members are available right now. Please try again later.',
+        };
+      }
+      await db.ref(`matchState/queue/${uid}/lastHeartbeatAt`).set(now);
+      return {
+        status: 'searching' as const,
+        joinedAt: existingMyEntry.joinedAt,
+        expiresAt: existingMyEntry.expiresAt,
+      };
+    }
+
+    const joinedAt = now;
+    const expiresAt = now + CHAT_QUEUE_TIMEOUT_MS;
+    await db.ref().update({
+      [`matchState/queue/${uid}`]: {
+        uid,
+        joinedAt,
+        lastHeartbeatAt: now,
+        expiresAt,
+        ...(excludeId ? { excludeId } : {}),
+      },
+      [`userActiveRoom/${uid}`]: null,
+    });
+    return { status: 'searching' as const, joinedAt, expiresAt };
+  } finally {
+    await releaseChatLock(db, lockToken);
+  }
+}
+
+export default async (req: Request): Promise<Response> => {
+  const originCheck = resolveAllowedOrigin(req);
+  if (!originCheck.allowed) {
+    return jsonRes(403, { error: 'Request origin denied.' }, null);
+  }
+  const echo = originCheck.echo;
+
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: corsHeaders(echo) });
+  }
+
+  const url = new URL(req.url);
+  const routePath =
+    url.pathname
+      .replace(/^\/\.netlify\/functions\/api(?=\/|$)/, '')
+      .replace(/^\/api(?=\/|$)/, '')
+      .replace(/\/+$/, '') || '/';
+  const method = req.method.toUpperCase();
+
+  const { auth: adminAuth, db: adminDb, configured } = getAdmin();
+
+  try {
+    // Health endpoints
+    if (method === 'GET' && routePath === '/health') {
+      const clientKeys = [
+        'VITE_FIREBASE_API_KEY',
+        'VITE_FIREBASE_AUTH_DOMAIN',
+        'VITE_FIREBASE_DATABASE_URL',
+        'VITE_FIREBASE_PROJECT_ID',
+        'VITE_FIREBASE_MESSAGING_SENDER_ID',
+        'VITE_FIREBASE_APP_ID',
+      ];
+      const firebaseClientConfigured = clientKeys.every((key) =>
+        Boolean(process.env[key]?.trim())
+      );
+      return jsonRes(200, {
+        status: 'ok',
+        firebaseClientConfigured,
+        firebaseAdminConfigured: configured,
+        runtime: 'netlify-functions',
+        phase: 2,
+      }, echo);
+    }
+
+    if (method === 'GET' && routePath === '/health/db') {
+      if (!configured || !adminDb) {
+        return jsonRes(503, { connected: false, firebaseAdminConfigured: false }, echo);
+      }
+      try {
+        await Promise.race([
+          adminDb.ref('stats/global').once('value'),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+        ]);
+        return jsonRes(200, { connected: true, firebaseAdminConfigured: true }, echo);
+      } catch {
+        return jsonRes(503, { connected: false, firebaseAdminConfigured: true }, echo);
+      }
+    }
+
+    // Public sanitized member directory
+    if (method === 'GET' && routePath === '/members') {
+      if (!configured || !adminDb) {
+        return jsonRes(503, { error: 'Firebase Admin SDK is not configured on Netlify yet.' }, echo);
+      }
+      const snap = await adminDb.ref('publicProfiles').once('value');
+      if (!snap.exists()) {
+        return jsonRes(200, { members: [] }, echo, { 'Cache-Control': 'public, max-age=15' });
+      }
+      const records = snap.val() as Record<string, Partial<PublicProfileRecord>>;
+      const members = Object.entries(records)
+        .filter(([, p]) => p && p.accountStatus === 'active' && p.emailVerified === true)
+        .map(([uid, p]) => sanitizePublicMember(uid, p))
+        .sort((a, b) => b.joinedAt - a.joinedAt);
+
+      return jsonRes(200, { members }, echo, { 'Cache-Control': 'public, max-age=15' });
+    }
+
+    const avatarMatch = /^\/members\/([^/]+)\/avatar$/.exec(routePath);
+    if (method === 'GET' && avatarMatch) {
+      if (!configured || !adminDb) {
+        return jsonRes(503, { error: 'Firebase Admin SDK is not configured on Netlify yet.' }, echo);
+      }
+      const uid = decodeURIComponent(avatarMatch[1]).trim();
+      if (!uid || /[.#$[\]/]/.test(uid)) {
+        return jsonRes(400, { error: 'Invalid member ID.' }, echo);
+      }
+      const pubSnap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
+      if (!pubSnap.exists()) {
+        return jsonRes(404, { error: 'Avatar not found.' }, echo);
+      }
+      const profile = pubSnap.val() as Partial<PublicProfileRecord>;
+      if (profile.accountStatus !== 'active' || profile.emailVerified !== true || !profile.hasAvatar) {
+        return jsonRes(200, { dataUrl: null }, echo, { 'Cache-Control': 'public, max-age=60' });
+      }
+      const avatarSnap = await adminDb.ref(`avatars/${uid}/dataUrl`).once('value');
+      const dataUrl = typeof avatarSnap.val() === 'string' ? (avatarSnap.val() as string) : null;
+      return jsonRes(200, { dataUrl }, echo, { 'Cache-Control': 'public, max-age=300' });
+    }
+
+    const memberMatch = /^\/members\/([^/]+)$/.exec(routePath);
+    if (method === 'GET' && memberMatch) {
+      if (!configured || !adminDb) {
+        return jsonRes(503, { error: 'Firebase Admin SDK is not configured on Netlify yet.' }, echo);
+      }
+      const uid = decodeURIComponent(memberMatch[1]).trim();
+      if (!uid || /[.#$[\]/]/.test(uid)) {
+        return jsonRes(400, { error: 'Invalid member ID.' }, echo);
+      }
+      const snap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
+      if (!snap.exists()) {
+        return jsonRes(404, { error: 'Member not found.' }, echo);
+      }
+      const profile = snap.val() as Partial<PublicProfileRecord>;
+      if (profile.accountStatus !== 'active' || profile.emailVerified !== true) {
+        return jsonRes(404, { error: 'Member not found.' }, echo);
+      }
+      return jsonRes(200, { member: sanitizePublicMember(uid, profile) }, echo, {
+        'Cache-Control': 'public, max-age=30',
+      });
+    }
+
+    // Public real-time chat online status
+    if (method === 'GET' && routePath === '/chat/status') {
+      if (!configured || !adminDb) {
+        return jsonRes(503, { error: 'Firebase Admin SDK is not configured on Netlify yet.' }, echo);
+      }
+      const now = Date.now();
+      const [queueSnap, activeSnap] = await Promise.all([
+        adminDb.ref('matchState/queue').once('value'),
+        adminDb.ref('matchState/active').once('value'),
+      ]);
+      const queue = (queueSnap.val() as Record<string, ChatQueueEntry> | null) ?? {};
+      const active = (activeSnap.val() as Record<string, ChatActiveEntry> | null) ?? {};
+      const uniqueOnline = new Set<string>();
+      let searchingCount = 0;
+      for (const [entryUid, entry] of Object.entries(queue)) {
+        if (
+          entry &&
+          typeof entry.lastHeartbeatAt === 'number' &&
+          typeof entry.expiresAt === 'number' &&
+          now - entry.lastHeartbeatAt <= CHAT_QUEUE_STALE_MS &&
+          now < entry.expiresAt
+        ) {
+          uniqueOnline.add(entryUid);
+          searchingCount += 1;
+        }
+      }
+      for (const [entryUid, entry] of Object.entries(active)) {
+        if (entry && typeof entry.lastHeartbeatAt === 'number' && now - entry.lastHeartbeatAt <= CHAT_ACTIVE_STALE_MS) {
+          uniqueOnline.add(entryUid);
+        }
+      }
+      return jsonRes(200, { onlineCount: uniqueOnline.size, searchingCount }, echo, {
+        'Cache-Control': 'no-store',
+      });
+    }
+
+    // Authenticated endpoints
+    const authRes = await verifyBearer(req, adminAuth);
+    if (!authRes.user) {
+      return jsonRes(authRes.status ?? 401, { error: authRes.error ?? 'Authentication required.' }, echo);
+    }
+    const user = authRes.user;
+    const uid = user.uid;
+
+    if (method === 'GET' && routePath === '/auth/me') {
+      return jsonRes(200, {
+        uid,
+        email: user.email ?? null,
+        emailVerified: Boolean(user.email_verified),
+        isAdmin: user.admin === true,
+      }, echo);
+    }
+
+    if (method === 'GET' && routePath === '/admin/check') {
+      if (user.admin !== true) {
+        return jsonRes(403, { error: 'Administrator privileges required.' }, echo);
+      }
+      return jsonRes(200, { ok: true, uid, role: 'admin' }, echo);
+    }
+
+    if (!configured || !adminDb) {
+      return jsonRes(503, { error: 'Firebase Admin SDK is not configured on Netlify yet.' }, echo);
+    }
+
+    // GET /api/profile/me
+    if (method === 'GET' && routePath === '/profile/me') {
+      const tokenEmailVerified = Boolean(user.email_verified);
+      const tokenEmail = user.email ?? '';
+      const [pubSnap, privSnap, avatarSnap] = await Promise.all([
+        adminDb.ref(`publicProfiles/${uid}`).once('value'),
+        adminDb.ref(`privateProfiles/${uid}`).once('value'),
+        adminDb.ref(`avatars/${uid}/dataUrl`).once('value'),
+      ]);
+
+      if (!pubSnap.exists()) {
+        return jsonRes(200, { exists: false, email: tokenEmail, emailVerified: tokenEmailVerified }, echo);
+      }
+
+      const publicProfile = pubSnap.val() as PublicProfileRecord;
+      const privateProfile = (privSnap.val() as PrivateProfileRecord | null) ?? {
+        email: tokenEmail,
+        homeDistrict: publicProfile.homeDistrict ?? '',
+        locationCheckStatus: 'pending' as const,
+        createdAt: publicProfile.joinedAt,
+        updatedAt: Date.now(),
+        settings: DEFAULT_SETTINGS,
+      };
+
+      if (publicProfile.emailVerified !== tokenEmailVerified) {
+        publicProfile.emailVerified = tokenEmailVerified;
+        await adminDb.ref(`publicProfiles/${uid}/emailVerified`).set(tokenEmailVerified);
+      }
+      if (tokenEmail && privateProfile.email !== tokenEmail) {
+        privateProfile.email = tokenEmail;
+        await adminDb.ref(`privateProfiles/${uid}/email`).set(tokenEmail);
+      }
+
+      return jsonRes(200, {
+        exists: true,
+        uid,
+        email: tokenEmail,
+        emailVerified: tokenEmailVerified,
+        publicProfile,
+        privateProfile: {
+          ...privateProfile,
+          settings: normalizeSettings(privateProfile.settings, DEFAULT_SETTINGS),
+        },
+        avatarDataUrl: typeof avatarSnap.val() === 'string' ? (avatarSnap.val() as string) : null,
+      }, echo);
+    }
+
+    // POST /api/profile/init
+    if (method === 'POST' && routePath === '/profile/init') {
+      const body = await readJsonBody(req);
+      if (!body) return jsonRes(413, { error: 'Invalid or oversized request payload.' }, echo);
+
+      const existingSnap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
+      if (existingSnap.exists()) {
+        const existingPub = existingSnap.val() as PublicProfileRecord;
+        const [existingPrivSnap, avatarSnap] = await Promise.all([
+          adminDb.ref(`privateProfiles/${uid}`).once('value'),
+          adminDb.ref(`avatars/${uid}/dataUrl`).once('value'),
+        ]);
+        return jsonRes(200, {
+          created: false,
+          uid,
+          publicProfile: existingPub,
+          privateProfile: existingPrivSnap.val() ?? null,
+          avatarDataUrl: typeof avatarSnap.val() === 'string' ? (avatarSnap.val() as string) : null,
+        }, echo);
+      }
+
+      const fullName = sanitizeText(body.fullName, 80);
+      const country = sanitizeText(body.country, 60);
+      const countryCode = sanitizeCountryCode(body.countryCode);
+      const city = sanitizeText(body.city, 60);
+      const homeDistrict = sanitizeText(body.homeDistrict, 60);
+      const aboutMe = sanitizeText(body.aboutMe, 280);
+
+      if (fullName.length < 2) {
+        return jsonRes(400, { error: 'Full name must be at least 2 characters.' }, echo);
+      }
+      if (!country || !countryCode) {
+        return jsonRes(400, { error: 'Please select a valid current country.' }, echo);
+      }
+      if (!city) {
+        return jsonRes(400, { error: 'Please select a valid current city.' }, echo);
+      }
+      if (!homeDistrict) {
+        return jsonRes(400, { error: 'Please select your home district in Bangladesh.' }, echo);
+      }
+
+      let validAvatarDataUrl: string | null = null;
+      if (body.avatarDataUrl !== undefined && body.avatarDataUrl !== null && body.avatarDataUrl !== '') {
+        const check = validateAvatarDataUrl(body.avatarDataUrl);
+        if (!check.ok) return jsonRes(400, { error: check.error }, echo);
+        validAvatarDataUrl = check.dataUrl;
+      }
+
+      const now = Date.now();
+      const publicProfile: PublicProfileRecord = {
+        fullName,
+        country,
+        countryCode,
+        city,
+        homeDistrict,
+        aboutMe,
+        avatarTone: DEFAULT_AVATAR_TONE,
+        hasAvatar: Boolean(validAvatarDataUrl),
+        joinedAt: now,
+        verificationStatus: 'pending',
+        accountStatus: 'active',
+        emailVerified: Boolean(user.email_verified),
+      };
+      const privateProfile: PrivateProfileRecord = {
+        email: user.email ?? '',
+        homeDistrict,
+        locationCheckStatus: 'pending',
+        createdAt: now,
+        updatedAt: now,
+        settings: DEFAULT_SETTINGS,
+      };
+
+      const updates: Record<string, unknown> = {
+        [`publicProfiles/${uid}`]: publicProfile,
+        [`privateProfiles/${uid}`]: privateProfile,
+        [`indexes/byCountry/${countryCode}/${uid}`]: true,
+        [`indexes/byDistrict/${sanitizeKey(homeDistrict)}/${uid}`]: true,
+      };
+      if (validAvatarDataUrl) {
+        updates[`avatars/${uid}`] = { dataUrl: validAvatarDataUrl, updatedAt: now };
+      }
+
+      await adminDb.ref().update(updates);
+      await recomputeCountryAndGlobalStats(adminDb, [countryCode]);
+
+      return jsonRes(201, {
+        created: true,
+        uid,
+        publicProfile,
+        privateProfile,
+        avatarDataUrl: validAvatarDataUrl,
+      }, echo);
+    }
+
+    // PUT /api/profile/me
+    if (method === 'PUT' && routePath === '/profile/me') {
+      const body = await readJsonBody(req);
+      if (!body) return jsonRes(413, { error: 'Invalid or oversized request payload.' }, echo);
+
+      const [pubSnap, privSnap] = await Promise.all([
+        adminDb.ref(`publicProfiles/${uid}`).once('value'),
+        adminDb.ref(`privateProfiles/${uid}`).once('value'),
+      ]);
+
+      if (!pubSnap.exists()) {
+        return jsonRes(404, { error: 'Profile not found. Please initialize your profile first.' }, echo);
+      }
+      const existingPub = pubSnap.val() as PublicProfileRecord;
+      if (existingPub.accountStatus === 'suspended') {
+        return jsonRes(403, { error: 'Suspended accounts cannot modify profile details.' }, echo);
+      }
+
+      const existingPriv = (privSnap.val() as PrivateProfileRecord | null) ?? {
+        email: user.email ?? '',
+        homeDistrict: existingPub.homeDistrict ?? '',
+        locationCheckStatus: 'pending' as const,
+        createdAt: existingPub.joinedAt,
+        updatedAt: Date.now(),
+        settings: DEFAULT_SETTINGS,
+      };
+      const settings = normalizeSettings(existingPriv.settings, DEFAULT_SETTINGS);
+
+      const fullName =
+        body.fullName !== undefined ? sanitizeText(body.fullName, 80) : existingPub.fullName;
+      const country =
+        body.country !== undefined ? sanitizeText(body.country, 60) : existingPub.country;
+      const countryCode =
+        body.countryCode !== undefined
+          ? sanitizeCountryCode(body.countryCode)
+          : existingPub.countryCode;
+      const city = body.city !== undefined ? sanitizeText(body.city, 60) : existingPub.city;
+      const homeDistrict =
+        body.homeDistrict !== undefined
+          ? sanitizeText(body.homeDistrict, 60)
+          : existingPriv.homeDistrict || existingPub.homeDistrict || '';
+      const aboutMe =
+        body.aboutMe !== undefined ? sanitizeText(body.aboutMe, 280) : existingPub.aboutMe;
+
+      if (fullName.length < 2) {
+        return jsonRes(400, { error: 'Full name must be at least 2 characters.' }, echo);
+      }
+      if (!country || !countryCode || !city || !homeDistrict) {
+        return jsonRes(400, { error: 'Country, city, and home district are required.' }, echo);
+      }
+
+      const now = Date.now();
+      const oldCountryCode = existingPub.countryCode;
+      const oldPublicDistrict = existingPub.homeDistrict;
+      const emailVerified = Boolean(user.email_verified);
+
+      const nextPublic: Record<string, unknown> = {
+        ...existingPub,
+        fullName,
+        country,
+        countryCode,
+        city,
+        homeDistrict,
+        aboutMe,
+        emailVerified,
+      };
+
+      const updates: Record<string, unknown> = {
+        [`publicProfiles/${uid}`]: nextPublic,
+        [`privateProfiles/${uid}/homeDistrict`]: homeDistrict,
+        [`privateProfiles/${uid}/updatedAt`]: now,
+        [`privateProfiles/${uid}/email`]: user.email ?? existingPriv.email,
+      };
+
+      if (oldCountryCode && oldCountryCode !== countryCode) {
+        updates[`indexes/byCountry/${oldCountryCode}/${uid}`] = null;
+      }
+      updates[`indexes/byCountry/${countryCode}/${uid}`] = true;
+
+      if (oldPublicDistrict && oldPublicDistrict !== homeDistrict) {
+        updates[`indexes/byDistrict/${sanitizeKey(oldPublicDistrict)}/${uid}`] = null;
+      }
+      updates[`indexes/byDistrict/${sanitizeKey(homeDistrict)}/${uid}`] = true;
+
+      await adminDb.ref().update(updates);
+      if (oldCountryCode !== countryCode) {
+        await recomputeCountryAndGlobalStats(adminDb, [oldCountryCode, countryCode]);
+      }
+
+      return jsonRes(200, {
+        uid,
+        publicProfile: {
+          ...existingPub,
+          fullName,
+          country,
+          countryCode,
+          city,
+          homeDistrict,
+          aboutMe,
+          emailVerified,
+        },
+        privateProfile: {
+          ...existingPriv,
+          homeDistrict,
+          email: user.email ?? existingPriv.email,
+          updatedAt: now,
+          settings,
+        },
+      }, echo);
+    }
+
+    // PUT /api/profile/settings
+    if (method === 'PUT' && routePath === '/profile/settings') {
+      const body = await readJsonBody(req);
+      if (!body) return jsonRes(413, { error: 'Invalid or oversized request payload.' }, echo);
+
+      const [pubSnap, privSnap] = await Promise.all([
+        adminDb.ref(`publicProfiles/${uid}`).once('value'),
+        adminDb.ref(`privateProfiles/${uid}`).once('value'),
+      ]);
+
+      if (!pubSnap.exists()) return jsonRes(404, { error: 'Profile not found.' }, echo);
+      const existingPub = pubSnap.val() as PublicProfileRecord;
+      if (existingPub.accountStatus === 'suspended') {
+        return jsonRes(403, { error: 'Suspended accounts cannot modify settings.' }, echo);
+      }
+
+      const existingPriv = (privSnap.val() as PrivateProfileRecord | null) ?? {
+        email: user.email ?? '',
+        homeDistrict: existingPub.homeDistrict ?? '',
+        locationCheckStatus: 'pending' as const,
+        createdAt: existingPub.joinedAt,
+        updatedAt: Date.now(),
+        settings: DEFAULT_SETTINGS,
+      };
+
+      const nextSettings = normalizeSettings(
+        body,
+        normalizeSettings(existingPriv.settings, DEFAULT_SETTINGS)
+      );
+      const savedDistrict = existingPriv.homeDistrict || existingPub.homeDistrict || '';
+      const now = Date.now();
+
+      const updates: Record<string, unknown> = {
+        [`privateProfiles/${uid}/settings`]: nextSettings,
+        [`privateProfiles/${uid}/updatedAt`]: now,
+      };
+
+      if (savedDistrict) {
+        updates[`privateProfiles/${uid}/homeDistrict`] = savedDistrict;
+        if (nextSettings.showHomeDistrict) {
+          updates[`publicProfiles/${uid}/homeDistrict`] = savedDistrict;
+          updates[`indexes/byDistrict/${sanitizeKey(savedDistrict)}/${uid}`] = true;
+        } else {
+          updates[`publicProfiles/${uid}/homeDistrict`] = null;
+          updates[`indexes/byDistrict/${sanitizeKey(savedDistrict)}/${uid}`] = null;
+        }
+      }
+
+      await adminDb.ref().update(updates);
+      return jsonRes(200, {
+        settings: nextSettings,
+        homeDistrictVisible: nextSettings.showHomeDistrict,
+      }, echo);
+    }
+
+    // PUT /api/profile/avatar
+    if (method === 'PUT' && routePath === '/profile/avatar') {
+      const body = await readJsonBody(req);
+      if (!body) return jsonRes(413, { error: 'Invalid or oversized request payload.' }, echo);
+
+      const pubSnap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
+      if (!pubSnap.exists()) {
+        return jsonRes(404, { error: 'Profile not found. Save your profile first.' }, echo);
+      }
+      const existingPub = pubSnap.val() as PublicProfileRecord;
+      if (existingPub.accountStatus === 'suspended') {
+        return jsonRes(403, { error: 'Suspended accounts cannot change profile pictures.' }, echo);
+      }
+
+      const check = validateAvatarDataUrl(body.dataUrl);
+      if (!check.ok) return jsonRes(400, { error: check.error }, echo);
+
+      const now = Date.now();
+      await adminDb.ref().update({
+        [`avatars/${uid}`]: { dataUrl: check.dataUrl, updatedAt: now },
+        [`publicProfiles/${uid}/hasAvatar`]: true,
+      });
+
+      return jsonRes(200, { ok: true, hasAvatar: true, updatedAt: now }, echo);
+    }
+
+    // DELETE /api/profile/avatar
+    if (method === 'DELETE' && routePath === '/profile/avatar') {
+      const pubSnap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
+      if (!pubSnap.exists()) return jsonRes(404, { error: 'Profile not found.' }, echo);
+      const existingPub = pubSnap.val() as PublicProfileRecord;
+      if (existingPub.accountStatus === 'suspended') {
+        return jsonRes(403, { error: 'Suspended accounts cannot modify profile pictures.' }, echo);
+      }
+
+      await adminDb.ref().update({
+        [`avatars/${uid}`]: null,
+        [`publicProfiles/${uid}/hasAvatar`]: false,
+      });
+
+      return jsonRes(200, { ok: true, hasAvatar: false }, echo);
+    }
+
+    // POST /api/profile/sync-email-verified
+    if (method === 'POST' && routePath === '/profile/sync-email-verified') {
+      if (!user.email_verified) {
+        return jsonRes(403, { error: 'Please verify your email address first.' }, echo);
+      }
+      const pubSnap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
+      if (pubSnap.exists()) {
+        await adminDb.ref().update({
+          [`publicProfiles/${uid}/emailVerified`]: true,
+          [`privateProfiles/${uid}/email`]: user.email ?? '',
+          [`privateProfiles/${uid}/updatedAt`]: Date.now(),
+        });
+      }
+      return jsonRes(200, { ok: true, emailVerified: true }, echo);
+    }
+
+    // POST /api/chat/start
+    if (method === 'POST' && routePath === '/chat/start') {
+      if (!user.email_verified) {
+        return jsonRes(403, { error: 'Please verify your email address to use Random Chat.' }, echo);
+      }
+      const pubSnap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
+      const profile = pubSnap.val() as Partial<PublicProfileRecord> | null;
+      if (!profile) {
+        return jsonRes(403, { error: 'Please complete your profile before starting Random Chat.' }, echo);
+      }
+      if (profile.accountStatus !== 'active') {
+        return jsonRes(403, { error: 'Suspended accounts cannot use Random Chat.' }, echo);
+      }
+      if (profile.emailVerified !== true) {
+        await adminDb.ref(`publicProfiles/${uid}/emailVerified`).set(true);
+        profile.emailVerified = true;
+      }
+      const body = (await readJsonBody(req)) ?? {};
+      const excludeId =
+        typeof body.excludeId === 'string' && body.excludeId.trim() ? body.excludeId.trim() : undefined;
+      await closeActiveChatRoom(adminDb, uid, body.reason === 'next' ? 'skipped' : 'partner_left');
+      const result = await tryMatchChatUser(adminDb, uid, profile, excludeId, true);
+      return jsonRes(200, result, echo);
+    }
+
+    // POST /api/chat/heartbeat
+    if (method === 'POST' && routePath === '/chat/heartbeat') {
+      const now = Date.now();
+      const [activeSnap, pointerSnap] = await Promise.all([
+        adminDb.ref(`matchState/active/${uid}`).once('value'),
+        adminDb.ref(`userActiveRoom/${uid}`).once('value'),
+      ]);
+      const active = activeSnap.val() as ChatActiveEntry | null;
+      const pointer = pointerSnap.val() as {
+        roomId?: string;
+        status?: string;
+        endReason?: string;
+        partner?: SanitizedChatPartner;
+        startedAt?: number;
+      } | null;
+
+      if (pointer?.status === 'ended') {
+        await adminDb.ref(`matchState/active/${uid}`).set(null);
+        return jsonRes(200, { status: 'ended', endReason: pointer.endReason ?? 'partner_left' }, echo);
+      }
+
+      if (active?.roomId) {
+        const [roomSnap, partnerActiveSnap] = await Promise.all([
+          adminDb.ref(`chatRooms/${active.roomId}`).once('value'),
+          adminDb.ref(`matchState/active/${active.partnerId}`).once('value'),
+        ]);
+        const room = roomSnap.val() as { status?: string; endReason?: string } | null;
+        const partnerActive = partnerActiveSnap.val() as ChatActiveEntry | null;
+        if (!room || room.status !== 'active') {
+          await adminDb.ref(`matchState/active/${uid}`).set(null);
+          return jsonRes(200, { status: 'ended', endReason: room?.endReason ?? 'partner_left' }, echo);
+        }
+        if (
+          !partnerActive ||
+          typeof partnerActive.lastHeartbeatAt !== 'number' ||
+          now - partnerActive.lastHeartbeatAt > CHAT_ACTIVE_STALE_MS
+        ) {
+          await closeActiveChatRoom(adminDb, uid, 'partner_disconnected');
+          return jsonRes(200, { status: 'ended', endReason: 'partner_disconnected' }, echo);
+        }
+        await adminDb.ref(`matchState/active/${uid}/lastHeartbeatAt`).set(now);
+        return jsonRes(200, {
+          status: 'connected',
+          roomId: active.roomId,
+          partner: pointer?.partner ?? null,
+          startedAt: pointer?.startedAt ?? active.joinedAt,
+        }, echo);
+      }
+
+      const queueSnap = await adminDb.ref(`matchState/queue/${uid}`).once('value');
+      const queueEntry = queueSnap.val() as ChatQueueEntry | null;
+      if (!queueEntry) {
+        if (pointer?.status === 'active' && pointer.roomId && pointer.partner) {
+          return jsonRes(200, {
+            status: 'connected',
+            roomId: pointer.roomId,
+            partner: pointer.partner,
+            startedAt: pointer.startedAt ?? now,
+          }, echo);
+        }
+        return jsonRes(200, { status: 'idle' }, echo);
+      }
+      if (now >= queueEntry.expiresAt) {
+        await adminDb.ref(`matchState/queue/${uid}`).set(null);
+        return jsonRes(200, {
+          status: 'timeout',
+          message: 'No members are available right now. Please try again later.',
+        }, echo);
+      }
+      const pubSnap = await adminDb.ref(`publicProfiles/${uid}`).once('value');
+      const profile = pubSnap.val() as Partial<PublicProfileRecord> | null;
+      if (!isEligibleChatProfile(profile)) {
+        await adminDb.ref(`matchState/queue/${uid}`).set(null);
+        return jsonRes(403, { error: 'Account is not eligible for Random Chat.' }, echo);
+      }
+      const result = await tryMatchChatUser(adminDb, uid, profile!, queueEntry.excludeId, false);
+      return jsonRes(200, result, echo);
+    }
+
+    // POST /api/chat/leave
+    if (method === 'POST' && routePath === '/chat/leave') {
+      const body = (await readJsonBody(req)) ?? {};
+      const endReason =
+        body.reason === 'disconnect'
+          ? 'partner_disconnected'
+          : body.reason === 'next'
+            ? 'skipped'
+            : 'partner_left';
+      await adminDb.ref(`matchState/queue/${uid}`).set(null);
+      await closeActiveChatRoom(adminDb, uid, endReason);
+      return jsonRes(200, { ok: true, status: 'idle' }, echo);
+    }
+
+    return jsonRes(404, { error: 'API endpoint not found.' }, echo);
+  } catch (err) {
+    console.error('Netlify API error:', err instanceof Error ? err.message : 'unknown');
+    return jsonRes(500, { error: 'Internal server error.' }, echo);
+  }
+};

@@ -1,15 +1,12 @@
 import React, { useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
-  Bell,
-  Compass,
+  ArrowLeft,
   LayoutDashboard,
   LogOut,
   Menu,
-  MessageCircle,
   PanelLeftClose,
   PanelLeftOpen,
-  Settings,
   Shield,
   User,
   X,
@@ -21,39 +18,23 @@ import { useApp } from '../context/AppContext';
 import { DEMO_MEMBER_USER } from '../services/authService';
 
 export const DashboardLayout: React.FC = () => {
-  const { user, logout, unreadCount, isFirebaseMode } = useApp();
+  const { user, logout, isFirebaseMode } = useApp();
   const navigate = useNavigate();
   const location = useLocation();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
 
-  // Use demo member preview if visitor clicks straight into Dashboard without signing in
   const activeUser = user ?? DEMO_MEMBER_USER;
 
+  // Minimal Dashboard: ONLY Overview and Profile Settings
   const navItems = [
     { to: '/dashboard', label: 'Overview', icon: LayoutDashboard, end: true },
-    { to: '/dashboard/profile', label: 'My Profile', icon: User, end: false },
-    { to: '/dashboard/members', label: 'Discover Members', icon: Compass, end: false },
-    { to: '/dashboard/chat', label: 'Random Chat', icon: MessageCircle, end: false },
-    {
-      to: '/dashboard/notifications',
-      label: 'Notifications',
-      icon: Bell,
-      end: false,
-      count: unreadCount,
-    },
-    { to: '/dashboard/settings', label: 'Settings', icon: Settings, end: false },
+    { to: '/dashboard/profile', label: 'Profile Settings', icon: User, end: false },
   ];
 
   const getPageTitle = () => {
-    const p = location.pathname;
-    if (p.startsWith('/dashboard/profile')) return 'My Profile';
-    if (p.startsWith('/dashboard/members/')) return 'Member Profile';
-    if (p.startsWith('/dashboard/members')) return 'Discover Members';
-    if (p.startsWith('/dashboard/chat')) return 'Random Chat';
-    if (p.startsWith('/dashboard/notifications')) return 'Notifications';
-    if (p.startsWith('/dashboard/settings')) return 'Settings';
+    if (location.pathname.startsWith('/dashboard/profile')) return 'Profile Settings';
     return 'Dashboard Overview';
   };
 
@@ -68,7 +49,7 @@ export const DashboardLayout: React.FC = () => {
       {/* Desktop Collapsible Deep Ink Sidebar */}
       <aside
         className={`hidden lg:flex flex-col bg-[#0B2238] text-[#E8E5D9] transition-all duration-200 shrink-0 ${
-          collapsed ? 'w-[74px]' : 'w-[252px]'
+          collapsed ? 'w-[74px]' : 'w-[248px]'
         }`}
       >
         <div className="h-16 px-4 flex items-center justify-between border-b border-[#E8E5D9]/12">
@@ -119,17 +100,22 @@ export const DashboardLayout: React.FC = () => {
               >
                 <Icon className="h-4.5 w-4.5 shrink-0" />
                 {!collapsed && <span className="flex-1 truncate">{item.label}</span>}
-                {!collapsed && item.count ? (
-                  <span className="font-mono text-xs tabular-nums font-medium opacity-90">
-                    {item.count}
-                  </span>
-                ) : null}
               </NavLink>
             );
           })}
         </nav>
 
         <div className="p-3 border-t border-[#E8E5D9]/12 space-y-1">
+          <Link
+            to="/"
+            title={collapsed ? 'Back to Website' : undefined}
+            className={`flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium text-[#E8E5D9]/75 hover:bg-[#E8E5D9]/10 hover:text-[#E8E5D9] transition-colors whitespace-nowrap ${
+              collapsed ? 'justify-center px-2' : ''
+            }`}
+          >
+            <ArrowLeft className="h-4.5 w-4.5 shrink-0" />
+            {!collapsed && <span className="truncate">Back to Website</span>}
+          </Link>
           {(!isFirebaseMode || user?.role === 'admin') && (
             <Link
               to="/admin"
@@ -198,14 +184,19 @@ export const DashboardLayout: React.FC = () => {
                   >
                     <Icon className="h-4.5 w-4.5 shrink-0" />
                     <span className="flex-1">{item.label}</span>
-                    {item.count ? (
-                      <span className="font-mono text-xs tabular-nums">{item.count}</span>
-                    ) : null}
                   </NavLink>
                 );
               })}
             </nav>
             <div className="p-3 border-t border-[#E8E5D9]/12 space-y-1">
+              <Link
+                to="/"
+                onClick={() => setMobileOpen(false)}
+                className="flex items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium text-[#E8E5D9]/80 hover:bg-[#E8E5D9]/10"
+              >
+                <ArrowLeft className="h-4.5 w-4.5 shrink-0" />
+                <span>Back to Website</span>
+              </Link>
               {(!isFirebaseMode || user?.role === 'admin') && (
                 <Link
                   to="/admin"
@@ -261,16 +252,6 @@ export const DashboardLayout: React.FC = () => {
               </Link>
             )}
             <Link
-              to="/dashboard/notifications"
-              aria-label="Notifications"
-              className="relative inline-flex h-9 w-9 items-center justify-center rounded-md text-[#4A5D6E] hover:bg-[#0B2238]/8 hover:text-[#0B2238] transition-colors"
-            >
-              <Bell className="h-4.5 w-4.5" />
-              {unreadCount > 0 && (
-                <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[#2F7D95]" />
-              )}
-            </Link>
-            <Link
               to="/dashboard/profile"
               className="flex items-center gap-2.5 rounded-md pl-1 pr-2 py-1 hover:bg-[#0B2238]/6 transition-colors"
             >
@@ -290,7 +271,7 @@ export const DashboardLayout: React.FC = () => {
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-5xl w-full mx-auto">
           <Outlet />
         </main>
       </div>

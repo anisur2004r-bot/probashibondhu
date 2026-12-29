@@ -9,12 +9,11 @@ import { RandomChatPage } from './chat/RandomChatPage';
 import { ToastContainer } from './components/ToastContainer';
 import { AppProvider } from './context/AppContext';
 import { DashboardOverview } from './dashboard/DashboardOverview';
-import { NotificationsPage } from './dashboard/NotificationsPage';
 import { ProfileSettingsPage } from './dashboard/ProfileSettingsPage';
 import { AdminLayout } from './layouts/AdminLayout';
 import { DashboardLayout } from './layouts/DashboardLayout';
 import { PublicLayout } from './layouts/PublicLayout';
-import { AdminRoute, ProtectedRoute, VerifiedMemberRoute } from './components/RouteGuards';
+import { AdminRoute, ProtectedRoute } from './components/RouteGuards';
 import { AboutPage } from './pages/AboutPage';
 import { ForgotPasswordPage } from './pages/auth/ForgotPasswordPage';
 import { LoginPage } from './pages/auth/LoginPage';
@@ -43,21 +42,10 @@ export default function App() {
           {/* Public Website Routes */}
           <Route element={<PublicLayout />}>
             <Route index element={<LandingPage />} />
-            <Route
-              path="members"
-              element={
-                <VerifiedMemberRoute>
-                  <MembersPage basePath="/members" />
-                </VerifiedMemberRoute>
-              }
-            />
+            <Route path="members" element={<MembersPage basePath="/members" />} />
             <Route
               path="members/:id"
-              element={
-                <VerifiedMemberRoute>
-                  <MemberProfilePage backPath="/members" chatPath="/chat" />
-                </VerifiedMemberRoute>
-              }
+              element={<MemberProfilePage backPath="/members" chatPath="/chat" />}
             />
             <Route path="chat" element={<RandomChatPage />} />
             <Route path="about" element={<AboutPage />} />
@@ -80,36 +68,8 @@ export default function App() {
             }
           >
             <Route index element={<DashboardOverview />} />
-            <Route
-              path="profile"
-              element={<ProfileSettingsPage key="profile" defaultTab="profile" />}
-            />
-            <Route
-              path="members"
-              element={
-                <VerifiedMemberRoute>
-                  <MembersPage basePath="/dashboard/members" embedded />
-                </VerifiedMemberRoute>
-              }
-            />
-            <Route
-              path="members/:id"
-              element={
-                <VerifiedMemberRoute>
-                  <MemberProfilePage
-                    backPath="/dashboard/members"
-                    chatPath="/dashboard/chat"
-                    embedded
-                  />
-                </VerifiedMemberRoute>
-              }
-            />
-            <Route path="chat" element={<RandomChatPage embedded />} />
-            <Route path="notifications" element={<NotificationsPage />} />
-            <Route
-              path="settings"
-              element={<ProfileSettingsPage key="settings" defaultTab="privacy" />}
-            />
+            <Route path="profile" element={<ProfileSettingsPage key="profile" />} />
+            <Route path="*" element={<Navigate to="/dashboard" replace />} />
           </Route>
 
           {/* Protected Admin Console Routes (requires admin custom claim in Firebase mode) */}

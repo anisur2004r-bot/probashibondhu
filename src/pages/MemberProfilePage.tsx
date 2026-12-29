@@ -179,7 +179,17 @@ export const MemberProfilePage: React.FC<MemberProfilePageProps> = ({
                 </Link>
                 <button
                   type="button"
-                  onClick={() => setReportOpen(true)}
+                  onClick={() => {
+                    if (!user) {
+                      addToast({
+                        type: 'info',
+                        title: 'Sign in required',
+                        description: 'Please log in to report a member profile.',
+                      });
+                      return;
+                    }
+                    setReportOpen(true);
+                  }}
                   aria-label="Report account"
                   className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[#0B2238]/20 text-[#4A5D6E] hover:text-rose-700 hover:border-rose-700/40 transition-colors"
                 >

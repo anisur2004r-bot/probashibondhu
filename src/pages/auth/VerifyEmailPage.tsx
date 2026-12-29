@@ -142,7 +142,7 @@ export const VerifyEmailPage: React.FC = () => {
           >
             {resending ? 'Sending...' : 'Resend email'}
           </button>
-          <Link to="/dashboard" className="hover:text-[#0B2238]">
+          <Link to="/" className="hover:text-[#0B2238]">
             Skip for now
           </Link>
         </div>

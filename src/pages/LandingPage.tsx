@@ -99,7 +99,10 @@ function computeMetrics(): LayoutMetrics {
 }
 
 export const LandingPage: React.FC = () => {
-  const { user } = useApp();
+  const { user, members, platformStats, isFirebaseMode } = useApp();
+  const realTotalMembers = isFirebaseMode
+    ? Math.max(platformStats?.totalMembers ?? 0, members.length)
+    : members.length;
   const [metrics, setMetrics] = useState<LayoutMetrics>(computeMetrics);
   const [webglFallback, setWebglFallback] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
@@ -325,8 +328,10 @@ export const LandingPage: React.FC = () => {
               A calm global community exclusively for Bangladeshi expatriates — discover members by
               country, city, or home district and share real conversations.
             </p>
-            <p className="mt-4 font-mono text-[11px] uppercase tracking-[0.16em] text-[#0B2238]/55">
-              ProbashiBondhu · Global Diaspora Edition
+            <p className="mt-4 font-mono text-[11px] uppercase tracking-[0.16em] text-[#0B2238]/65 tabular-nums">
+              {isFirebaseMode
+                ? `${realTotalMembers.toLocaleString()} registered ${realTotalMembers === 1 ? 'member' : 'members'} · Global Diaspora Edition`
+                : 'ProbashiBondhu · Global Diaspora Edition'}
             </p>
           </div>
         </div>
@@ -360,6 +365,12 @@ export const LandingPage: React.FC = () => {
           <p className="mt-4 font-mono text-[12px] text-[#0B2238]/85 max-w-[300px] leading-relaxed">
             Discover fellow Bangladeshis across countries and cities, without noisy feeds.
           </p>
+          {isFirebaseMode && (
+            <p className="mt-2 font-mono text-[11px] uppercase tracking-[0.14em] text-[#0B2238]/70 tabular-nums">
+              {realTotalMembers.toLocaleString()} registered{' '}
+              {realTotalMembers === 1 ? 'member' : 'members'}
+            </p>
+          )}
           <div className="mt-5 flex items-center gap-3 pointer-events-auto">
             <Link
               to="/members"

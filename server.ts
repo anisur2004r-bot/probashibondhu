@@ -11,6 +11,8 @@ import {
   requireAuth,
   type AuthenticatedRequest,
 } from './server/middleware/auth.ts';
+import chatRoutes from './server/routes/chat.ts';
+import memberRoutes from './server/routes/members.ts';
 import profileRoutes from './server/routes/profile.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -203,8 +205,14 @@ async function startServer() {
     });
   });
 
+  // Public sanitized member directory & avatar routes (active & email-verified only, zero private data)
+  app.use('/api/members', memberRoutes);
+
   // Phase 2 Member Profile routes (Admin SDK verified writes)
   app.use('/api/profile', profileRoutes);
+
+  // Real-time Random Chat server-authoritative matching & presence routes
+  app.use('/api/chat', chatRoutes);
 
   // Explicit JSON 404 for unknown API paths
   app.use('/api', (_req, res) => {
